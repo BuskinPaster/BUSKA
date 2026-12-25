@@ -294,7 +294,7 @@ export function applyWithUndo(edit: GraphicsPreset, label: string, tier?: string
 let beforePro: { profile: string; dataDir: string; settings: Values } | undefined
 
 export function applyConsoleProfile(id: string): void {
-  if (!['series-s', 'series-x', 'ps5-pro'].includes(id)) return
+  if (!['series-s', 'ps5-slim', 'series-x', 'ps5-pro'].includes(id)) return
   if (state.hardwarePending || !state.settingsLoaded || state.editingProfile) return
   const edit = consoleProfileEdit(id)
   const entering = id === 'ps5-pro' && activeConsoleProfile() !== 'ps5-pro'
