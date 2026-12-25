@@ -159,10 +159,13 @@ mod device_type {
         (&raw const OEM).cast_mut().cast()
     }
 
-    /// What the title's code maps to each model's device type.
+    /// What the title's code maps to each model's device type. PS5 Slim
+    /// reports the Series X device type: the title has no tier for an
+    /// invented value and would fall to its default arm; Slim differs
+    /// by its memory pools instead.
     pub(super) fn console_mode(console: Console) -> u32 {
         match console {
-            Console::SeriesX => 0x64,
+            Console::SeriesX | Console::Ps5Slim => 0x64,
             Console::SeriesS => 0x60,
         }
     }

@@ -31,6 +31,7 @@ pub(crate) fn vram_settings((w, h): (u32, u32)) -> Option<Settings> {
     let console = match crate::console::current() {
         crate::console::Console::SeriesX => "series-x",
         crate::console::Console::SeriesS => "series-s",
+        crate::console::Console::Ps5Slim => "ps5-slim",
     };
     let mut s = Settings::from_choices(console, &format!("{w}x{h}"), |key| {
         values.get(key).cloned().unwrap_or_else(|| "default".into())

@@ -507,7 +507,12 @@ impl Config {
 
     fn estimate_mib(&self, budget: u64, arch: &str) -> i64 {
         let mut s = self.settings.clone();
-        s.console = if self.console == Console::SeriesX { "series-x" } else { "series-s" }.into();
+        s.console = match self.console {
+            Console::SeriesX => "series-x",
+            Console::Ps5Slim => "ps5-slim",
+            Console::SeriesS => "series-s",
+        }
+        .into();
         s.resolution = format!("{}x{}", self.output.0, self.output.1);
         if s.upscaler.is_empty() { s.upscaler = "default".into(); }
         if s.dlss_int8.is_empty() { s.dlss_int8 = "off".into(); }
@@ -542,7 +547,11 @@ impl Config {
     }
 
     fn log(&self, usage: Usage, arch: &str) {
-        let console = if self.console == Console::SeriesX { "series_x" } else { "series_s" };
+        let console = match self.console {
+            Console::SeriesX => "series_x",
+            Console::Ps5Slim => "ps5_slim",
+            Console::SeriesS => "series_s",
+        };
         let (w, h) = self.output;
         let mut features = vec![console.to_owned(), format!("{w}x{h}")];
         if self.rr {

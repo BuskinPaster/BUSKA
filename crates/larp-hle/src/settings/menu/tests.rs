@@ -421,6 +421,7 @@ fn upscaler_mode_default_resets_without_baking_in_the_profile() {
     for (profile, label) in [
         (Console::SeriesX, "default (performance)"),
         (Console::SeriesS, "default (quality)"),
+        (Console::Ps5Slim, "default (balanced)"),
         (Console::SeriesX, "default (performance)"),
     ] {
         console::set(profile);

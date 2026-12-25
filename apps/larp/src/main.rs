@@ -296,6 +296,7 @@ enum Unimplemented {
 enum Console {
     SeriesX,
     SeriesS,
+    Ps5Slim,
 }
 
 fn main() -> Result<()> {

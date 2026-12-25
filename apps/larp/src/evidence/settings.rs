@@ -262,6 +262,7 @@ impl Settings {
         let profile = match console {
             Console::SeriesX => "series-x",
             Console::SeriesS => "series-s",
+            Console::Ps5Slim => "ps5-slim",
         };
         let fields = BTreeMap::from([
             (

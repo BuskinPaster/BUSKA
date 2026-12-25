@@ -200,9 +200,10 @@ pub fn render_pools_ready(width: u32, height: u32) {
 }
 
 /// Series S needs the enlarged pools even when the output is a stock size.
-/// Limit native mode to the output presets through 1440p.
+/// Limit native mode to the output presets through 1440p. PS5 Slim keeps
+/// the Series X allowance: its pools sit between the two.
 fn native_allowed(console: Console, upscaler: u32, output: Option<(u32, u32)>) -> bool {
-    console == Console::SeriesX
+    console != Console::SeriesS
         || (upscaler == DLSS
             && matches!(output, Some((1280, 720 | 800) | (1664, 936) | (1680, 1050) | (1920, 1080 | 1200) | (2560, 1440))))
 }
@@ -218,12 +219,14 @@ pub fn native_available() -> bool {
 // exactly 1.0 opts into DLAA, including LARP_UPSCALER_SCALE overrides.
 const NATIVE: f32 = 0.98;
 const QUALITY: f32 = 2.0 / 3.0;
+const BALANCED: f32 = 0.58;
 
 /// The host upscaler's Auto choice, shared with the F10 value label.
 pub const fn default_scale(console: Console) -> f32 {
     match console {
         Console::SeriesS => QUALITY,
         Console::SeriesX => 0.5,
+        Console::Ps5Slim => BALANCED,
     }
 }
 
@@ -1735,7 +1738,7 @@ fn feature_request(
     let native = render == output
         && !output.contains(&0)
         && native_allowed(console, DLSS, native_output)
-        && (console == Console::SeriesX || native_output == Some((output[0], output[1])));
+        && (console != Console::SeriesS || native_output == Some((output[0], output[1])));
     let quality = match perf_quality(render[0] as f32 / output[0].max(1) as f32) {
         5 if !native => 2,
         mode => mode,

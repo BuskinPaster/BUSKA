@@ -1,7 +1,7 @@
 //! Which console the title runs on. Titles pick settings (resolution,
 //! memory budgets) by it, so the user chooses; Series X unless told.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 const GIB: usize = 1 << 30;
 
@@ -10,12 +10,18 @@ pub enum Console {
     #[default]
     SeriesX,
     SeriesS,
+    /// Between Series S and Series X: mid-tier memory pools and the
+    /// Balanced upscaler default (see `dlss::default_scale`). The
+    /// reported device type stays Series X's (see `xsystem`), so the
+    /// title keeps its X detail tiers over these smaller pools.
+    Ps5Slim,
 }
 
 impl Console {
     /// Title memory in bytes: (GPU-optimal, standard). Series X in the
     /// advanced configuration; Series S has one range, counted as standard
-    /// (7,776 MiB, the published console-mode figure).
+    /// (7,776 MiB, the published console-mode figure). PS5 Slim sits
+    /// between: 10 GiB total against the S's ~7.6 and the X's 13.5.
     // shortcut: later system updates gave Series S titles more (amount not
     // published here); the title sizes nothing from this figure
     // (it goes by the device type), so update it if a title does.
@@ -23,6 +29,7 @@ impl Console {
         match self {
             Console::SeriesX => (10 * GIB, 7 * GIB / 2),
             Console::SeriesS => (0, 7_776 << 20),
+            Console::Ps5Slim => (6 * GIB, 4 * GIB),
         }
     }
 
@@ -30,21 +37,27 @@ impl Console {
         match self {
             Console::SeriesX => "Xbox Series X",
             Console::SeriesS => "Xbox Series S",
+            Console::Ps5Slim => "PS5 Slim",
         }
     }
 }
 
-static SERIES_S: AtomicBool = AtomicBool::new(false);
+static CONSOLE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Set before the title starts.
 pub fn set(console: Console) {
-    SERIES_S.store(console == Console::SeriesS, Ordering::Relaxed);
+    let code = match console {
+        Console::SeriesX => 0,
+        Console::SeriesS => 1,
+        Console::Ps5Slim => 2,
+    };
+    CONSOLE.store(code, Ordering::Relaxed);
 }
 
 pub fn current() -> Console {
-    if SERIES_S.load(Ordering::Relaxed) {
-        Console::SeriesS
-    } else {
-        Console::SeriesX
+    match CONSOLE.load(Ordering::Relaxed) {
+        1 => Console::SeriesS,
+        2 => Console::Ps5Slim,
+        _ => Console::SeriesX,
     }
 }
