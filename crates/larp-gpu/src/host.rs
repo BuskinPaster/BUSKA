@@ -10691,7 +10691,7 @@ impl Flight {
     fn touch_ref(&self) -> Option<&Touch> {
         Some(self.touch.as_ref()?.get_or_build(|noted, from| {
             let runs: Vec<&HostList> = self.order.iter().map(|&i| self.lists[i].host()).collect();
-            Touch::of(&runs, self.card.as_ref(), noted, from)
+            Touch::of(&runs, self.card.as_ref(), noted, from, None)
         }))
     }
 }
@@ -10799,6 +10799,26 @@ impl std::ops::Deref for TouchRanges {
     }
 }
 
+fn touch_push(to: &mut FastMap<usize, TouchRanges>, shadow: usize, from: usize, end: usize) {
+    use std::collections::hash_map::Entry;
+    match to.entry(shadow) {
+        Entry::Occupied(mut e) => e.get_mut().push((from, end)),
+        Entry::Vacant(e) => {
+            e.insert(TouchRanges::One((from, end)));
+        }
+    }
+}
+
+/// Touch ranges the submission's gather already collected from the
+/// lists' deferred steps (reads, writes and held copies, fed producers
+/// included), so `Touch::of` need not scan the steps again. The lazy
+/// flight path passes `None` and scans as before.
+struct CollectedTouch {
+    reads: FastMap<usize, TouchRanges>,
+    writes: FastMap<usize, TouchRanges>,
+    held: FastSet<usize>,
+}
+
 /// What a submission's lists and the layer's work in them touch, as far as
 /// the layer tracks it: the textures they name and those the layer takes
 /// to a copy layout, the ranges of host copies they bring up to date
@@ -10837,19 +10857,28 @@ struct Touch {
 impl Touch {
     /// Of the lists `runs` of a submission, with its compare `card` and
     /// what its own work did, `noted`; `from`, its host queue's fence value
-    /// signalled last before its lists.
-    fn of(runs: &[&HostList], card: Option<&CardPlan>, noted: &PreludeNotes, from: u64) -> Touch {
+    /// signalled last before its lists. `collected` carries the reads,
+    /// writes and held copies the submission's gather already took from
+    /// the same deferred steps (state that cannot change between
+    /// gather and here: the lists are closed, and running them holds
+    /// each list's deferred lock, so no step can be added in between);
+    /// `None` scans the steps here, as the lazy flight path does.
+    fn of(
+        runs: &[&HostList],
+        card: Option<&CardPlan>,
+        noted: &PreludeNotes,
+        from: u64,
+        collected: Option<CollectedTouch>,
+    ) -> Touch {
         use std::sync::Arc;
         let mut t = Touch { from, ..Touch::default() };
-        let add = |to: &mut FastMap<usize, TouchRanges>, shadow: usize, from: usize, end: usize| {
-            use std::collections::hash_map::Entry;
-            match to.entry(shadow) {
-                Entry::Occupied(mut e) => e.get_mut().push((from, end)),
-                Entry::Vacant(e) => {
-                    e.insert(TouchRanges::One((from, end)));
-                }
-            }
-        };
+        let have_collected = collected.is_some();
+        if let Some(c) = collected {
+            t.reads = c.reads;
+            t.writes = c.writes;
+            t.held = c.held;
+        }
+        let add = touch_push;
         for list in runs {
             t.rt_read |= list.rt_read.load(Ordering::Relaxed);
             t.rt_write |= list.rt_write.load(Ordering::Relaxed);
@@ -10862,35 +10891,37 @@ impl Touch {
                         }
                     });
                 }
-                session.deferred(|deferred| {
-                    for step in &deferred.copies {
-                        match step {
-                            Step::Refresh(shadow, address, len, _) | Step::Exact(shadow, address, len, _) => {
-                                add(&mut t.reads, Arc::as_ptr(shadow) as usize, *address, *address + *len)
-                            }
-                            Step::GpuWrite(shadow, address, len) => {
-                                add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len)
-                            }
-                            _ => {}
-                        }
-                    }
-                    for (&key, shadow) in &deferred.copies_held {
-                        t.held.insert(key);
-                        // Fed producers have no Step::GpuWrite. Recover their
-                        // ranges from the recording's sorted write union.
-                        if !deferred.gpu_writes.is_empty() && shadow.fed() {
-                            let (start, len) = shadow.span();
-                            let (lo, hi) = (start as usize, start.saturating_add(len) as usize);
-                            let first = deferred.gpu_writes.partition_point(|&(_, end)| end <= lo);
-                            for &(a, b) in &deferred.gpu_writes[first..] {
-                                if a >= hi {
-                                    break;
+                if !have_collected {
+                    session.deferred(|deferred| {
+                        for step in &deferred.copies {
+                            match step {
+                                Step::Refresh(shadow, address, len, _) | Step::Exact(shadow, address, len, _) => {
+                                    add(&mut t.reads, Arc::as_ptr(shadow) as usize, *address, *address + *len)
                                 }
-                                add(&mut t.writes, key, a.max(lo), b.min(hi));
+                                Step::GpuWrite(shadow, address, len) => {
+                                    add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len)
+                                }
+                                _ => {}
                             }
                         }
-                    }
-                });
+                        for (&key, shadow) in &deferred.copies_held {
+                            t.held.insert(key);
+                            // Fed producers have no Step::GpuWrite. Recover their
+                            // ranges from the recording's sorted write union.
+                            if !deferred.gpu_writes.is_empty() && shadow.fed() {
+                                let (start, len) = shadow.span();
+                                let (lo, hi) = (start as usize, start.saturating_add(len) as usize);
+                                let first = deferred.gpu_writes.partition_point(|&(_, end)| end <= lo);
+                                for &(a, b) in &deferred.gpu_writes[first..] {
+                                    if a >= hi {
+                                        break;
+                                    }
+                                    add(&mut t.writes, key, a.max(lo), b.min(hi));
+                                }
+                            }
+                        }
+                    });
+                }
                 if list.has_dirty(DIRTY_CARD_READS) {
                     session.card_reads(|reads| {
                         for &(shadow, from, end) in reads.iter() {
@@ -11715,6 +11746,11 @@ struct SubmitCopies {
     // (list occurrence, step index), retaining repeated lists and the
     // insertion point of each list's dynamically generated card writes.
     writes: Vec<(usize, usize)>,
+    /// `Touch::of`'s reads/writes/held, collected in this same gather
+    /// pass over the lists' deferred steps (see `CollectedTouch`).
+    touch_reads: FastMap<usize, TouchRanges>,
+    touch_writes: FastMap<usize, TouchRanges>,
+    touch_held: FastSet<usize>,
 }
 
 impl SubmitCopies {
@@ -11752,10 +11788,45 @@ impl SubmitCopies {
                     if matches!(step, Step::Refresh(..)) {
                         span.ask = (span.ask.0.min(*a), span.ask.1.max(b));
                     }
+                    touch_push(&mut self.touch_reads, std::sync::Arc::as_ptr(shadow) as usize, *a, b);
                 }
-                Step::GpuWrite(..) => self.writes.push((list, i)),
+                Step::GpuWrite(shadow, a, len) => {
+                    self.writes.push((list, i));
+                    touch_push(&mut self.touch_writes, std::sync::Arc::as_ptr(shadow) as usize, *a, *a + *len);
+                }
                 _ => {}
             }
+        }
+    }
+
+    /// The held copies and fed producers' write ranges of one list,
+    /// as `Touch::of` collects them from the same deferred state.
+    fn gather_held(&mut self, deferred: &Deferred) {
+        for (&key, shadow) in &deferred.copies_held {
+            self.touch_held.insert(key);
+            // Fed producers have no Step::GpuWrite. Recover their
+            // ranges from the recording's sorted write union.
+            if !deferred.gpu_writes.is_empty() && shadow.fed() {
+                let (start, len) = shadow.span();
+                let (lo, hi) = (start as usize, start.saturating_add(len) as usize);
+                let first = deferred.gpu_writes.partition_point(|&(_, end)| end <= lo);
+                for &(a, b) in &deferred.gpu_writes[first..] {
+                    if a >= hi {
+                        break;
+                    }
+                    touch_push(&mut self.touch_writes, key, a.max(lo), b.min(hi));
+                }
+            }
+        }
+    }
+
+    /// Hand the collected touch ranges to `Touch::of` (the submission
+    /// keeps the flights they describe; this buffer starts empty).
+    fn take_touch(&mut self) -> CollectedTouch {
+        CollectedTouch {
+            reads: std::mem::take(&mut self.touch_reads),
+            writes: std::mem::take(&mut self.touch_writes),
+            held: std::mem::take(&mut self.touch_held),
         }
     }
 
@@ -11768,6 +11839,9 @@ impl SubmitCopies {
         self.spans.clear();
         self.by_shadow.reuse();
         self.writes.clear();
+        self.touch_reads.reuse();
+        self.touch_writes.reuse();
+        self.touch_held.reuse();
     }
 
     fn snapshot(&mut self, line: &Line) {
@@ -11799,7 +11873,9 @@ fn prepare_copies(runs: &[&HostList], late: bool, copies: &mut SubmitCopies) {
         }
     }
     for (i, list) in runs.iter().enumerate() {
-        copies.gather(i, &list.deferred().copies);
+        let deferred = list.deferred();
+        copies.gather(i, &deferred.copies);
+        copies.gather_held(&deferred);
     }
     if planning && !copies.has_run && !copies.items.is_empty() {
         plan_card_order(runs, copies, &owners);
@@ -17835,6 +17911,9 @@ impl Host {
             laps.mark(hitch_detail::SendPart::Tiles);
         }
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
+        // Gathered touch ranges for `Touch::of` below, taken before the
+        // reset clears the buffers for the next submission.
+        let collected = copies.take_touch();
         let back = declared_writes(runs, &copies.writes);
         copies.reset();
         SUBMIT_COPIES.set(copies);
@@ -17875,7 +17954,7 @@ impl Host {
         let touch = if late {
             let from = submitted[queue];
             if own {
-                let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
+                let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from, Some(collected)));
                 if queue == crate::queues::GRAPHICS {
                     self.graphics_lists(&t, floor);
                 } else {
@@ -17884,7 +17963,7 @@ impl Host {
                 Some(FlightTouch::Ready(t))
             } else if queue == crate::queues::GRAPHICS {
                 if self.has_flights(crate::queues::COMPUTE, floor) {
-                    let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
+                    let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from, Some(collected)));
                     self.graphics_lists(&t, floor);
                     Some(FlightTouch::Ready(t))
                 } else {
@@ -17895,7 +17974,7 @@ impl Host {
                     })
                 }
             } else if self.has_flights(crate::queues::GRAPHICS, floor) {
-                let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
+                let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from, Some(collected)));
                 self.compute_lists(&t, after[crate::queues::GRAPHICS], floor, setup);
                 Some(FlightTouch::Ready(t))
             } else {
@@ -26898,7 +26977,7 @@ mod lazy_touch_and_submit_tests {
         let calls = AtomicUsize::new(0);
         let first = touch.get_or_build(|noted, from| {
             calls.fetch_add(1, Ordering::Relaxed);
-            Touch::of(&[], None, noted, from)
+            Touch::of(&[], None, noted, from, None)
         });
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert_eq!(first.from, 42);
@@ -27556,19 +27635,37 @@ mod fed_prelude_tests {
         assert!(!list.has_dirty(DIRTY_CARD_READS));
         let mut noted = PreludeNotes::default();
         drop(list.take_fed_snapshots(&mut noted).unwrap());
-        let reads = Touch::of(&[&list], None, &noted, 0);
+        let reads = Touch::of(&[&list], None, &noted, 0, None);
         assert!(reads.fills.is_empty());
-        let writes = || Touch::of(&[&writer], None, &PreludeNotes::default(), 0);
+        let writes = || Touch::of(&[&writer], None, &PreludeNotes::default(), 0, None);
         // The first byte of the zero padding is outside the source range.
         writer.note_gpu_work();
         shadow.gpu_writes(&writer, 0x10006, 1);
         assert!(!meet(&reads, &writes()).order);
         shadow.gpu_writes(&writer, 0x10005, 1);
         assert!(meet(&reads, &writes()).order && meet(&writes(), &reads).order);
+        // The gather-collected touch ranges match the scanned ones.
+        let mut copies = SubmitCopies::default();
+        for (i, l) in [&list, &writer].iter().enumerate() {
+            let deferred = l.deferred();
+            copies.gather(i, &deferred.copies);
+            copies.gather_held(&deferred);
+        }
+        let collected = Touch::of(&[&list, &writer], None, &noted, 0, Some(copies.take_touch()));
+        let scanned = Touch::of(&[&list, &writer], None, &noted, 0, None);
+        let ranges = |m: &FastMap<usize, TouchRanges>| {
+            let mut v: Vec<_> = m.iter().map(|(&k, r)| (k, r.to_vec())).collect();
+            v.sort_by_key(|&(k, _)| k);
+            v
+        };
+        assert_eq!(ranges(&collected.reads), ranges(&scanned.reads));
+        assert_eq!(ranges(&collected.writes), ranges(&scanned.writes));
+        assert_eq!(ranges(&collected.steps), ranges(&scanned.steps));
+        assert_eq!(collected.held, scanned.held);
         list.mark(Repeat { again: true, syncs: false, worked: true });
         let mut replay = PreludeNotes::default();
         assert!(list.take_fed_snapshots(&mut replay).is_none());
-        let repeated = Touch::of(&[&list], None, &replay, 0);
+        let repeated = Touch::of(&[&list], None, &replay, 0, None);
         assert!(repeated.steps.is_empty() && !meet(&repeated, &writes()).order);
         writer.close();
         list.close();
