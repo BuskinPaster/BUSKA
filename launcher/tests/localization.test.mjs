@@ -1621,7 +1621,7 @@ test('profile labels, dialogs and errors use all 14 catalogs and keep stable opt
       'The BUSKA executable needs a parent directory',
     ]) {
       if (code !== 'en') assert.notEqual(t(message), message, code)
-      assert.match(t(message), /VODKA/)
+      assert.match(t(message), /BUSKA/)
     }
     const error = state.profileError('profile-field:' + JSON.stringify([
       'invalid', 'settings.crowd_density', '"55%"', '"50%", "65%"',
