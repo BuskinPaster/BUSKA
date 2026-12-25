@@ -3,7 +3,8 @@
 //! speed-limit idea goes to Jarvis-69 and the bogdy fork.
 
 use larp_hle::modules::dstorage::score;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Rule {
@@ -16,12 +17,16 @@ enum Rule {
 
 impl Rule {
     fn parse(value: Option<&str>) -> Self {
+        // Soft by default: the title's demote stays for far/side objects
+        // and as the emergency fallback, but near frontal upgrades are
+        // not held back while the read queue is coping. Explicit
+        // `LARP_STREAM_SPEED_RULE=title|off` opts back out.
         match value.map(str::trim) {
-            Some("soft") => Self::Soft,
+            Some("title") => Self::Title,
             Some("off") => Self::Off,
             #[cfg(feature = "diagnostics")]
             Some("force") => Self::Force,
-            _ => Self::Title,
+            _ => Self::Soft,
         }
     }
 
@@ -33,14 +38,44 @@ impl Rule {
         wanted > current && self != Self::Off && (forced || at_speed())
     }
 
-    fn limit(self, wanted: u8, current: u8, large: bool, side: bool, pressure: u32, age_us: u64) -> u8 {
-        if self == Self::Soft && pressure == 0 && age_us <= 25_000 {
-            return wanted.min(if large { 3 } else { 2 });
+    fn limit(self, wanted: u8, current: u8, large: bool, side: bool, emergency: bool, age_us: u64) -> u8 {
+        if self == Self::Soft && !emergency && age_us <= SOFT_QUEUE_MAX_US {
+            // Finest (3) only for large frontal objects; side and small
+            // objects cap at 2 while moving, so the finest level lands
+            // where it fills the screen instead of everywhere — texture
+            // memory does not grow globally at speed.
+            return wanted.min(if large && !side { 3 } else { 2 });
         }
         let title = if !large { 0 } else if side { 1 } else { wanted.min(2) };
         // A transient backlog can postpone an upgrade, but must not undo
         // the preceding soft upgrade and force another load on recovery.
         if self == Self::Soft { title.max(current) } else { title }
+    }
+}
+
+/// Oldest queued read age (µs) up to which soft keeps relaxing at
+/// speed. Past it the title's demote resumes (never below the current
+/// band, so no reload churn).
+const SOFT_QUEUE_MAX_US: u64 = 125_000;
+
+/// Whether the oldest queued read stopped aging over a >=50 ms window:
+/// the queue is draining or stable, not growing. Sampled only on the
+/// emergency path (critical VRAM), at most once per window.
+fn queue_not_growing(age: u64) -> bool {
+    static TREND: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+    let now = Instant::now();
+    let mut slot = TREND.lock().unwrap_or_else(|e| e.into_inner());
+    match *slot {
+        Some((at, prev)) if now.duration_since(at) >= Duration::from_millis(50) => {
+            let not_growing = age <= prev;
+            *slot = Some((now, age));
+            not_growing
+        }
+        Some(_) => false,
+        None => {
+            *slot = Some((now, age));
+            false
+        }
     }
 }
 
@@ -77,12 +112,19 @@ extern "system" fn choose(wanted: u8, current: u8, object: usize) -> u32 {
     };
     // SAFETY: the mapped motion state's direction flag.
     let side = large && unsafe { ((state + 0x20) as *const u8).read_volatile() != 0 };
-    let (pressure, age) = if rule == Rule::Soft {
-        (larp_hle::cardmem::pressure_level(), score::oldest_us())
+    // Emergency fallback only at critical VRAM (over 97% of budget)
+    // with a queue that stopped growing: ordinary pressure no longer
+    // collapses soft back to the title demote mid-drive.
+    let (emergency, age) = if rule == Rule::Soft {
+        let age = score::oldest_us();
+        let emergency = age <= SOFT_QUEUE_MAX_US
+            && larp_hle::cardmem::vram_critical()
+            && queue_not_growing(age);
+        (emergency, age)
     } else {
-        (0, 0)
+        (false, 0)
     };
-    let answer = rule.limit(wanted, current, large, side, pressure, age);
+    let answer = rule.limit(wanted, current, large, side, emergency, age);
     score::held(wanted - answer);
     u32::from(answer)
 }
@@ -114,12 +156,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_and_non_rising_bands_preserve_the_title() {
-        for value in [None, Some("title"), Some("1"), Some("unknown")] {
-            assert_eq!(Rule::parse(value), Rule::Title);
+    fn defaults_to_soft_and_non_rising_bands_preserve_the_title() {
+        for value in [None, Some("soft"), Some("1"), Some("unknown")] {
+            assert_eq!(Rule::parse(value), Rule::Soft, "{value:?}");
         }
+        assert_eq!(Rule::parse(Some("title")), Rule::Title);
         #[cfg(not(feature = "diagnostics"))]
-        assert_eq!(Rule::parse(Some("force")), Rule::Title);
+        assert_eq!(Rule::parse(Some("force")), Rule::Soft);
         #[cfg(feature = "diagnostics")]
         assert_eq!(Rule::parse(Some("force")), Rule::Force);
         for rule in [Rule::Title, Rule::Soft, Rule::Off] {
@@ -138,30 +181,33 @@ mod tests {
     }
 
     #[test]
-    fn soft_only_relaxes_a_healthy_queue_and_never_exceeds_demand() {
+    fn soft_relaxes_until_the_queue_ages_out_and_never_exceeds_demand() {
+        // (large, side, title cap, soft cap): finest (3) only for large
+        // frontal objects; side and small stay at 2 while soft holds.
         for (large, side, title, soft) in [
-            (false, false, 0, 2), (true, false, 2, 3), (true, true, 1, 3),
+            (false, false, 0, 2), (true, false, 2, 3), (true, true, 1, 2),
         ] {
             #[cfg(feature = "diagnostics")]
-            assert_eq!(Rule::Force.limit(3, 0, large, side, 0, 0), title);
-            assert_eq!(Rule::Title.limit(3, 0, large, side, 0, 0), title);
-            assert_eq!(Rule::Soft.limit(3, 0, large, side, 0, 25_000), soft);
-            assert_eq!(Rule::Soft.limit(3, 0, large, side, 0, 25_001), title);
-            assert_eq!(Rule::Soft.limit(3, 0, large, side, 1, 0), title);
-            assert_eq!(Rule::Soft.limit(1, 0, large, side, 0, 0), 1);
+            assert_eq!(Rule::Force.limit(3, 0, large, side, false, 0), title);
+            assert_eq!(Rule::Title.limit(3, 0, large, side, false, 0), title);
+            assert_eq!(Rule::Soft.limit(3, 0, large, side, false, SOFT_QUEUE_MAX_US), soft);
+            assert_eq!(Rule::Soft.limit(3, 0, large, side, false, SOFT_QUEUE_MAX_US + 1), title);
+            assert_eq!(Rule::Soft.limit(3, 0, large, side, true, 0), title);
+            assert_eq!(Rule::Soft.limit(1, 0, large, side, false, 0), 1);
         }
     }
 
     #[test]
-    fn soft_keeps_band_two_when_a_three_request_meets_backlog_or_pressure() {
+    fn soft_never_demotes_below_current_on_backlog_or_emergency() {
         for (large, side) in [(false, false), (true, true), (true, false)] {
-            assert_eq!(Rule::Soft.limit(3, 2, large, side, 0, 25_001), 2);
-            assert_eq!(Rule::Soft.limit(3, 2, large, side, 1, 0), 2);
+            assert_eq!(Rule::Soft.limit(3, 2, large, side, false, SOFT_QUEUE_MAX_US + 1), 2);
+            assert_eq!(Rule::Soft.limit(3, 2, large, side, true, 0), 2);
         }
-        assert_eq!(Rule::Soft.limit(3, 2, true, true, 0, 0), 3);
-        assert_eq!(Rule::Title.limit(3, 2, false, false, 0, 0), 0);
+        assert_eq!(Rule::Soft.limit(3, 2, true, true, false, 0), 2);
+        assert_eq!(Rule::Soft.limit(3, 2, true, false, false, 0), 3);
+        assert_eq!(Rule::Title.limit(3, 2, false, false, false, 0), 0);
         #[cfg(feature = "diagnostics")]
-        assert_eq!(Rule::Force.limit(3, 2, true, true, 0, 0), 1);
+        assert_eq!(Rule::Force.limit(3, 2, true, true, false, 0), 1);
     }
 
     #[test]

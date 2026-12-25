@@ -775,6 +775,14 @@ pub fn pressure_level() -> u32 {
     PRESSURE_LEVEL.load(Relaxed) as u32
 }
 
+/// Whether the card's own memory use is within 3% of its budget
+/// (used over 97% of budget): an OOM-risk threshold for callers that
+/// would otherwise spend more — the streaming speed rule's emergency
+/// fallback to the title's demote.
+pub fn vram_critical() -> bool {
+    figures().is_some_and(|f| f.budget > 0 && f.used.saturating_mul(100) > f.budget * 97)
+}
+
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
 pub fn texture_drop_placed() {
     TEXTURE_DROP_PLACED.store(true, Relaxed);

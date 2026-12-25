@@ -329,7 +329,7 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | `LARP_HELPER_AT_ENTRY` | Set to `0` to disable the early helper-lane check used by five pixel shaders on native RDNA 3 drivers. Changing this setting can make BUSKA prepare shaders and pipelines again. |
 | `LARP_SCRIPT_GUARD=0` | Disable recovery from two known script crashes on game version 1.0.2.1. Use this only to reproduce a crash. |
 | `LARP_RR_SPECULAR_MOTION=0` | Stop generating motion vectors for reflections when DLSS Ray Reconstruction is active. |
-| `LARP_STREAM_SPEED_RULE` | Experimental. At driving speed, `title` (default) keeps the game's limit on texture upgrades, `soft` relaxes it when memory and the loading queue have room, and `off` removes it. |
+| `LARP_STREAM_SPEED_RULE` | Experimental. At driving speed, `soft` (default) relaxes the game's limit on texture upgrades while the oldest queued read is under 125 ms old: large frontal objects may reach the finest band, side and small objects cap at band 2, and bands already reached are never demoted. Only critical VRAM (over 97% of budget) with a queue that stopped growing falls back to `title` until it clears. `title` keeps the game's limit, `off` removes it. |
 | `LARP_STREAM_SCORE=1` | Log how long texture updates take and how long detail is held back. Search for `stream score`. |
 | `LARP_RR_CHECK=1` | Log missing or delayed inputs to DLSS Ray Reconstruction and whether reflection motion vectors are in use. Search for `RR check`. |
 | `LARP_MESH_DRAIN` | To diagnose GPU hangs, set this to a comma-separated list of 16-digit hexadecimal mesh shader hashes or `all`. This adds waits before selected mesh draws and can slow the game. |
