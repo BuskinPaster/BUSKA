@@ -2637,6 +2637,14 @@ fn vehicle_stationary(last_gas_input: Option<Instant>, now: Instant, seat: Seat)
         && last_gas_input.is_none_or(|t| now.duration_since(t) >= STATIONARY_AFTER)
 }
 
+/// Keyboard gas held: the RT trigger axis or the stick-up axis (`MoveUp`,
+/// where W lives in the default bindings), mouse fire aside. Feeds the
+/// standing estimate's timestamp in `sample`.
+fn gas_held(b: &Bindings, held: impl Fn(u8) -> bool) -> bool {
+    b.axes[1].iter().copied().any(|vk| !is_mouse_button(vk) && held(vk))
+        || b.axes[5].iter().copied().any(|vk| !is_mouse_button(vk) && held(vk))
+}
+
 /// Assumed cellphone state for the keyboard layer. The title exposes no
 /// "phone open" signal we read, so the phone key itself is the toggle:
 /// pressing it in the world opens the assumed phone, pressing it again —
@@ -3360,8 +3368,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     // standing-vehicle estimate for `eval_pad_at`. The brake is not
     // counted — holding it at a fuel pump is standing there, and Space
     // must already be X in that moment.
-    let gas_input = b.axes[1].iter().copied().any(|vk| !is_mouse_button(vk) && held(vk));
-    if gas_input {
+    if gas_held(b, &held) {
         m.last_gas_input = Some(now);
     }
     m.phone.update(
@@ -6434,6 +6441,18 @@ pub(crate) mod tests {
                 assert_eq!(bits_held(&bits, vk), key_held(&keys, vk), "vk {vk:#04x} keys {vks:?}");
             }
         }
+    }
+
+    #[test]
+    fn gas_held_sees_keyboard_gas_not_brake_or_mouse_fire() {
+        // Regression: the standing timer once watched only the RT axis
+        // (mouse-only by default), so W never stamped it and Space stayed
+        // X — the handbrake — never fired while driving.
+        let b = parse(DEFAULT_BINDINGS_INI).unwrap();
+        assert!(gas_held(&b, |vk| vk == b'W'));
+        assert!(!gas_held(&b, |vk| vk == b'S'));
+        assert!(!gas_held(&b, |vk| vk == 1));
+        assert!(!gas_held(&b, |_| false));
     }
 
     #[test]
