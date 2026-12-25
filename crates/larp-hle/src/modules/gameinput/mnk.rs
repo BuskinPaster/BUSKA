@@ -3257,11 +3257,12 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     static START: OnceLock<Instant> = OnceLock::new();
     let ms = now.duration_since(*START.get_or_init(|| now)).as_millis() as u64;
     let wheel_key = wheel().poll(ms);
+    let held_keys = key_bits(keys);
     let held = |vk: u8| match vk {
         _ if ui != UiMode::None && (is_mouse_button(vk) || vk == WHEEL_UP || vk == WHEEL_DOWN) => false,
         WHEEL_UP | WHEEL_DOWN => wheel_key == Some(vk),
         _ if is_mouse_button(vk) => swallowed & (1 << vk) == 0 && mouse_buttons & (1 << vk) != 0,
-        _ => key_held(keys, vk),
+        _ => bits_held(&held_keys, vk),
     };
 
     // Hold `RightStickMouse` (default Alt) under `NativeAim = 1` to temporarily
@@ -3463,6 +3464,39 @@ fn key_sides(vk: u8) -> [u8; 2] {
 fn key_held(keys: &[KeyState], vk: u8) -> bool {
     let sides = key_sides(vk);
     keys.iter().any(|k| sides.contains(&k.virtual_key))
+}
+
+/// One pass over the poll's keys into a 256-bit set, so asking whether a
+/// key is held is a lookup instead of a scan of every held key per call
+/// (hundreds of calls per poll). Side modifiers also set their generic
+/// bit, matching `key_held` exactly: a generic code in `keys` itself
+/// never counts, because the poll reports modifiers by side only.
+fn key_bits(keys: &[KeyState]) -> [u64; 4] {
+    let mut bits = [0u64; 4];
+    let mut set = |vk: u8| bits[usize::from(vk >> 6)] |= 1u64 << (vk & 63);
+    for key in keys {
+        match key.virtual_key {
+            0x10 | 0x11 | 0x12 => {}
+            0xA0 | 0xA1 => {
+                set(key.virtual_key);
+                set(0x10);
+            }
+            0xA2 | 0xA3 => {
+                set(key.virtual_key);
+                set(0x11);
+            }
+            0xA4 | 0xA5 => {
+                set(key.virtual_key);
+                set(0x12);
+            }
+            vk => set(vk),
+        }
+    }
+    bits
+}
+
+fn bits_held(bits: &[u64; 4], vk: u8) -> bool {
+    bits[usize::from(vk >> 6)] & (1u64 << (vk & 63)) != 0
 }
 
 /// A sprint click starts this long after the player starts moving (the
@@ -6379,6 +6413,17 @@ pub(crate) mod tests {
         // Aircraft yaw (Q -> X) yields to Q's literal button (right shoulder).
         assert_eq!(press(Seat::AircraftPilot, &[b'Q'], moving).buttons, X);
         assert_eq!(press(Seat::AircraftPilot, &[b'Q'], phone).buttons, RIGHT_SHOULDER);
+    }
+
+    #[test]
+    fn key_bits_match_key_held_for_every_virtual_key() {
+        for vks in [&[][..], &[0xA0], &[0xA1], &[0x10], &[0x41, 0x20, 0xA4, 0xA5], &[0x11, 0xA3]] {
+            let keys: Vec<_> = vks.iter().copied().map(ks).collect();
+            let bits = key_bits(&keys);
+            for vk in 0..=u8::MAX {
+                assert_eq!(bits_held(&bits, vk), key_held(&keys, vk), "vk {vk:#04x} keys {vks:?}");
+            }
+        }
     }
 
     #[test]
