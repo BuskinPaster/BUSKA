@@ -3057,9 +3057,13 @@ fn eval_pad_at(
         // Speed prompts and radial categories use literal LT/RT. Keep W/S
         // available in both contexts without converting mouse clicks to fire.
         if literal_priority {
-            // Standing vehicle / open cellphone: no trigger conversion or
-            // vehicle actions. W/S stay on the left stick (below) and the
-            // literal buttons folded above belong to the prompt or phone.
+            // Standing vehicle / open cellphone: no vehicle actions, but
+            // W/S keep driving the triggers as in the radial wheel below
+            // (the default LT/RT are mouse-only, so skipping this would
+            // leave the keyboard pedals dead), and W/S stay on the left
+            // stick too, for the phone's own navigation.
+            left_trigger = left_trigger.max(move_down);
+            right_trigger = right_trigger.max(move_up);
         } else if cinematic || radial_wheel {
             if vehicle_actions != 0 {
                 let (mapped, _, _) = gameplay_controls.route(vehicle_actions, 0.0, 0.0);
@@ -6406,6 +6410,10 @@ pub(crate) mod tests {
         assert_eq!(press(Seat::Driver, &[0x20], standing).buttons, X);
         assert_eq!(press(Seat::Driver, &[b'N'], standing).buttons, 0);
         assert_eq!(press(Seat::Driver, &[b'W'], standing).left_y, 1.0);
+        // The pedals still reach the triggers while standing, like gas and
+        // brake on the radial wheel (keyboard LT/RT are mouse-only).
+        assert_eq!(press(Seat::Driver, &[b'W'], standing).right_trigger, 1.0);
+        assert_eq!(press(Seat::Driver, &[b'S'], standing).left_trigger, 1.0);
         assert_eq!(press(Seat::BoatDriver, &[b'N'], standing).buttons, 0);
         // The open cellphone claims the same keys in every seat: literal
         // buttons stay literal and vehicle actions pause.
