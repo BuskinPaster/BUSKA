@@ -256,7 +256,7 @@ fn default_language() -> String {
 }
 
 // Shared with the importer's validation hints.
-pub(crate) const CONSOLES: &[&str] = &["series-x", "series-s"];
+pub(crate) const CONSOLES: &[&str] = &["series-x", "ps5-slim", "series-s"];
 pub(crate) const DLSS_PRESETS: &[&str] = &["default", "M", "L", "K", "J"];
 pub(crate) const RR_PRESETS: &[&str] = &["auto", "F", "E", "D", "default"];
 pub(crate) const DLSS_INT8_MODES: &[&str] = &[

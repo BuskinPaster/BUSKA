@@ -143,14 +143,14 @@ function trackName(track: string): string {
 
 function displayValue(key: string, value: string): string {
   if (key === 'rr_preset' && value === 'default') return t('NVIDIA default')
-  if (key === 'profile') return { 'series-s': 'Series S', 'series-x': 'Series X' }[value] ?? value
+  if (key === 'profile') return { 'series-s': 'Series S', 'series-x': 'Series X', 'ps5-slim': 'PS5 Slim' }[value] ?? value
   if (key === 'frame_rate' && value === 'unlimited') return t('Unlimited')
   return formatChoiceLabel(value)
 }
 
 function choices(field: VariantKey): string[] {
   switch (field) {
-    case 'profile': return ['series-s', 'series-x']
+    case 'profile': return ['series-s', 'series-x', 'ps5-slim']
     case 'upscaler': return ['off', 'dlss', 'fsr', 'xess']
     default: return state.definitions.get(FIELDS.find(f => f.key === field)!.setting)?.choices ?? []
   }

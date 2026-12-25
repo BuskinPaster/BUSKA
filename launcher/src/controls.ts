@@ -84,10 +84,11 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'console',
     label: 'Console profile',
-    description: 'Series S saves VRAM. Series X adds detail. PS5 Pro maxes visuals (12 GB+ VRAM).',
+    description: 'Series S saves VRAM. PS5 Slim sits between S and X. Series X adds detail. PS5 Pro maxes visuals (12 GB+ VRAM).',
     control: 'segmented',
     choices: [
       ['series-s', 'Series S'],
+      ['ps5-slim', 'PS5 Slim'],
       ['series-x', 'Series X'],
       ['ps5-pro', 'PS5 Pro'],
     ],
@@ -1155,7 +1156,8 @@ const autoSizes = [
 export function outputSize(profile: string, resolution: string, display?: Display, ultrawide = false): string {
   if (resolution !== 'default') return resolution
   const { displayWidth: width, displayHeight: height } = display ?? {}
-  const x = profile === 'series-x'
+  const slim = profile === 'ps5-slim'
+  const x = profile === 'series-x' || slim
   if (width == null || height == null) return x ? '3840x2160' : '1920x1080'
   if (ultrawide && width >= 640 && width <= 7680 && height >= 360 && height <= 4320) return `${width}x${height}`
   const cap = x ? 3840 * 2400 : 2560 * 1440
@@ -1186,9 +1188,9 @@ export function fitBadges(key: string, launch: LaunchOptions, display?: Display)
 }
 
 export function allowsNative(profile: string, resolution: string, upscaler: string, nvidia: boolean, display?: Display, ultrawide = false): boolean {
-  if (profile !== 'series-s') return true
-  return nvidia && (upscaler === 'dlss' || upscaler === 'default')
+  if (profile === 'series-s') return nvidia && (upscaler === 'dlss' || upscaler === 'default')
     && seriesSNative.has(outputSize(profile, resolution, display, ultrawide))
+  return true
 }
 
 const renderScales = new Map([
@@ -1197,7 +1199,7 @@ const renderScales = new Map([
 ])
 
 export function defaultUpscalerMode(profile: string): string {
-  return profile === 'series-s' ? 'quality' : 'performance'
+  return profile === 'series-s' ? 'quality' : profile === 'ps5-slim' ? 'balanced' : 'performance'
 }
 
 // Preview the requested size. F9 reports the actual dispatch after any backend fallback.

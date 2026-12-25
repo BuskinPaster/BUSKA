@@ -359,7 +359,7 @@ test('Radeon treats imported DLSS generation as Auto, limits it to 2× and keeps
   assert.equal(app.values.frame_generation, '4x')
 })
 
-test('Recommended settings clear Pro when switching to Series S and preserve ordinary Series X tweaks', async () => {
+test('Recommended settings clear Pro when switching to PS5 Slim and preserve ordinary Series X tweaks', async () => {
   for (const pro of [true, false]) {
     const app = fixture()
     app.tab = 'System'
@@ -372,7 +372,7 @@ test('Recommended settings clear Pro when switching to Series S and preserve ord
     app.hardware.vramBytes = 8 * 2 ** 30
     assert.equal(await app.applySetupFix('preset'), true)
     assert.equal(cleared, true)
-    assert.equal(app.activeConsoleProfile(), 'series-s')
+    assert.equal(app.activeConsoleProfile(), 'ps5-slim')
     assert.equal(app.settingValue('bvh_quality'), pro ? 'default' : 'high')
     assert.equal(app.settingValue('ray_reconstruction'), pro ? 'default' : 'on')
     assert.equal(app.settingValue('reflex'), pro ? 'on' : 'boost')
@@ -452,7 +452,7 @@ test('Graphics shows the active preset, gated Pro and a profile-scoped one-step 
   assert.doesNotMatch(app.defaultResolutionLabel(), /3840×1600/)
   Object.assign(app.hardware, { displayWidth, displayHeight })
   const choices = [...html.matchAll(/data-seg-key="console" data-seg-value="([^"]+)"/g)].map(m => m[1])
-  assert.deepEqual(choices, ['series-s', 'series-x', 'ps5-pro'])
+  assert.deepEqual(choices, ['series-s', 'ps5-slim', 'series-x', 'ps5-pro'])
   assert.deepEqual(segmentedTitleControls.frame_generation.map(o => o.value), ['default', '2x', '3x', '4x'])
   assert.deepEqual(segmentedTitleControls.frame_rate.map(o => o.value), ['default', '20', '30', '40', '60', '120'])
   app.hardware.vramBytes = 11.49 * 2 ** 30

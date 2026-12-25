@@ -441,7 +441,7 @@ fn variant_config(
         }
         match variant.profile.as_str() {
             "current" => (),
-            "series-s" | "series-x" => config.launch.console = variant.profile.clone(),
+            "series-s" | "series-x" | "ps5-slim" => config.launch.console = variant.profile.clone(),
             _ => anyhow::bail!("Unknown benchmark profile"),
         }
         for (key, value) in [

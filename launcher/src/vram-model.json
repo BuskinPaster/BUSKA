@@ -1,7 +1,7 @@
 {
   "reserve_percent": 12, "reserve_min": 960, "reserve_max": 1600,
   "split": 10240,
-  "series_s": [5650, 6150], "series_x": [6100, 7200],
+  "series_s": [5650, 6150], "ps5_slim": [5900, 6700], "series_x": [6100, 7200],
   "pro": [950, 1100], "amd": [260, 120],
   "texture_one": [150, 320], "texture_two": [250, 560],
   "output_pixels": 2073600, "internal_pixels": 921600,
@@ -17,7 +17,7 @@
   "warp": 310, "warp_with_fg": 90, "warp_rate": 25,
   "stream_divisor": 2, "stream_cap_mib": 3600,
   "stream_wine_divisor": 3, "stream_wine_cap_mib": 3000,
-  "stream_x": 6236, "stream_s": 3977,
+  "stream_x": 6236, "stream_slim": 5100, "stream_s": 3977,
   "stream_percent": 30, "stream_min": -500, "stream_max": 1200,
   "kept_divisor": 24, "kept_min": 128, "kept_max": 512, "kept_percent": 85,
   "margin_divisor": 16, "margin_min": 384, "over": 150

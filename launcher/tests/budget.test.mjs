@@ -310,7 +310,7 @@ test('changing console after a Pro trim discards all Pro detail Undo fields', as
       app.renderPane = () => {}
       assert.equal(await app.applySetupFix('preset'), true)
     } else app.config.launch.console = 'series-s'
-    assert.equal(app.activeConsoleProfile(), 'series-s')
+    assert.equal(app.activeConsoleProfile(), recommended ? 'ps5-slim' : 'series-s')
     assert.doesNotMatch(app.renderFitHint(), /undo-fit/)
     const writes = app.writes.length
     app.handleFitAction('undo-fit')

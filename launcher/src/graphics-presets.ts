@@ -116,7 +116,9 @@ function activeProDetail(): Values | undefined {
 }
 
 export function activeConsoleProfile() {
-  if (state.config.launch.console !== 'series-x') return 'series-s'
+  const console = state.config.launch.console
+  if (console === 'ps5-slim') return 'ps5-slim'
+  if (console !== 'series-x') return 'series-s'
   return activeProDetail() ? 'ps5-pro' : 'series-x'
 }
 

@@ -15,7 +15,8 @@ export function suggestInt8(launch: LaunchOptions, hw: Hardware | undefined, ray
 const trims = [
   ['neural_rendering', 'off'], ['ray_reconstruction', 'off'], ['frame_warp', 'off'],
   ['dlssInt8', 'off'], ['dlssPreset', 'default'], ['texture_detail', '1 level down'],
-  ['texture_detail', '2 levels down'], ['frame_generation', 'off'], ['upscaler_mode', 'performance'], ['console', 'series-s'],
+  ['texture_detail', '2 levels down'], ['frame_generation', 'off'], ['upscaler_mode', 'performance'],
+  ['console', 'ps5-slim'], ['console', 'series-s'],
 ] as const
 type TrimKey = typeof trims[number][0]
 type TrimAction = { key: TrimKey; value: string }
@@ -76,10 +77,13 @@ const round = (value: number) => Math.sign(value) * Math.round(Math.abs(value))
 
 // Match pager::auto_category_target, including its 64 KiB alignment. Only
 // fall back to the process budget for the size check if VRAM is unknown.
-function autoStreamMiB(bytes: number, budget: number, nvidiaWine: boolean, x: boolean) {
+function autoStreamMiB(bytes: number, budget: number, nvidiaWine: boolean, console: string) {
   const physical = bytes / 2 ** 20 || budget
   const available = Math.min(physical, budget)
-  if (available <= 0 || (!nvidiaWine && physical >= m.split)) return x ? m.stream_x : m.stream_s
+  const slim = console === 'ps5-slim'
+  if (available <= 0 || (!nvidiaWine && physical >= m.split)) {
+    return slim ? m.stream_slim : console === 'series-x' ? m.stream_x : m.stream_s
+  }
   const divisor = nvidiaWine ? m.stream_wine_divisor : m.stream_divisor
   const cap = nvidiaWine ? m.stream_wine_cap_mib : m.stream_cap_mib
   return Math.min(Math.floor(available * 16 / divisor) / 16, cap)
@@ -113,12 +117,13 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
   const delta = out - m.output_pixels / 1e6
   const output = clamp(round(delta * m.output_rate), m.output_min, m.output_max)
   const internal = clamp(round((out * scale * scale - m.internal_pixels / 1e6) * m.internal_rate), m.internal_min, m.internal_max)
-  let base = (x ? m.series_x : m.series_s)[tier] + Math.min(output, 0) + Math.min(internal, 0)
+  const slim = s.console === 'ps5-slim'
+  let base = (x ? m.series_x : slim ? m.ps5_slim : m.series_s)[tier] + Math.min(output, 0) + Math.min(internal, 0)
   if (amd) base += m.amd[tier]
   if (s.textureDetail === '1 level down') base -= m.texture_one[tier]
   if (s.textureDetail === '2 levels down') base -= m.texture_two[tier]
   if (s.streamBudget > 0) {
-    const auto = autoStreamMiB(hw?.vramBytes ?? 0, budget, linux && nvidia, x)
+    const auto = autoStreamMiB(hw?.vramBytes ?? 0, budget, linux && nvidia, s.console)
     base += clamp(round((s.streamBudget - auto) * m.stream_percent / 100), m.stream_min, m.stream_max)
   }
   if (s.keptMipsMb > 0) {
@@ -133,7 +138,7 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
     estimate += cost
     segments.push({ id, labelKey, gb: cost / 1024, kind })
   }
-  add('console', x ? 'Series X' : 'Series S', base, 'base')
+  add('console', x ? 'Series X' : slim ? 'PS5 Slim' : 'Series S', base, 'base')
   if (s.proDetail) add('proDetail', 'PS5 Pro detail', m.pro[tier], 'base')
   add('resolution', 'Resolution', output, 'base')
   add('upscaler_mode', 'Upscaler mode', internal, 'feature')

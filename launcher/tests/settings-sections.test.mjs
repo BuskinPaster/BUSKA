@@ -166,7 +166,7 @@ test('Graphics offers all three console profiles and F10 retains the live rain o
   assert.ok(settingsSections(definitions).find(s => s.id === 'graphics').keys.includes('console'))
   const field = launchFields.find(f => f.key === 'console')
   assert.equal(field.label, 'Console profile')
-  assert.deepEqual(field.choices.map(([id]) => id), ['series-s', 'series-x', 'ps5-pro'])
+  assert.deepEqual(field.choices.map(([id]) => id), ['series-s', 'ps5-slim', 'series-x', 'ps5-pro'])
   assert.equal(regular.find(m => m[1] === 'rain_fix')[3], 'Now')
 })
 

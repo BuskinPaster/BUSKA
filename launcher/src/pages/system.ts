@@ -330,7 +330,7 @@ function recommendedPreset(): { console: string; texture: string } | null {
   const gb = (state.hardware?.vramBytes ?? 0) / 2 ** 30
   if (gb <= 0) return null
   if (gb < 7) return { console: 'series-s', texture: '2 levels down' }
-  if (gb < 11) return { console: 'series-s', texture: 'default' }
+  if (gb < 11) return { console: 'ps5-slim', texture: 'default' }
   return null
 }
 
