@@ -2622,17 +2622,19 @@ fn routes_driving(seat: Seat, in_world: bool, radial_wheel: bool, quick_nav: boo
     in_world && is_driving_seat(seat) && !radial_wheel && !quick_nav && !any_cinematic
 }
 
-/// How long without gas or brake input counts as standing. The title's
-/// vehicle speed is not readable here, so this is the proxy: a car at rest
-/// after braking at a fuel station qualifies, while a handbrake tap on the
-/// move — gas held, or lifted only just — stays well inside the window.
+/// How long without gas input counts as standing. The title's vehicle
+/// speed is not readable here, so this is the proxy: a car at rest at a
+/// fuel station qualifies, while a handbrake tap on the move — gas held,
+/// or lifted only just — stays well inside the window. The brake
+/// deliberately does not reset the timer: holding it at the pump is how
+/// the vehicle stands there, and Space must already be X in that moment.
 const STATIONARY_AFTER: Duration = Duration::from_millis(750);
 
-/// Whether a crewed vehicle counts as standing: no gas/brake input for
+/// Whether a crewed vehicle counts as standing: no gas input for
 /// [`STATIONARY_AFTER`]. Passengers and empty seats never count.
-fn vehicle_stationary(last_drive_input: Option<Instant>, now: Instant, seat: Seat) -> bool {
+fn vehicle_stationary(last_gas_input: Option<Instant>, now: Instant, seat: Seat) -> bool {
     matches!(seat, Seat::Driver | Seat::BoatDriver | Seat::AircraftPilot)
-        && last_drive_input.is_none_or(|t| now.duration_since(t) >= STATIONARY_AFTER)
+        && last_gas_input.is_none_or(|t| now.duration_since(t) >= STATIONARY_AFTER)
 }
 
 /// Assumed cellphone state for the keyboard layer. The title exposes no
@@ -2674,9 +2676,9 @@ struct Mouse {
     gas: GasRamp,
     /// Assumed cellphone state (`PhoneLatch`), kept across polls.
     phone: PhoneLatch,
-    /// Last poll that held a gas/brake (or throttle) key; feeds
-    /// [`vehicle_stationary`].
-    last_drive_input: Option<Instant>,
+    /// Last poll that held a gas (or throttle) key; feeds
+    /// [`vehicle_stationary`]. The brake never stamps this.
+    last_gas_input: Option<Instant>,
     velocity: [f32; 2],
     stick: [f32; 2],
     /// Positional 360-degree virtual stick for Weapon Wheel (`Tab`), `Alt`
@@ -2754,7 +2756,7 @@ impl Mouse {
                 routing: std::mem::take(&mut self.routing),
                 gas: std::mem::take(&mut self.gas),
                 phone: std::mem::take(&mut self.phone),
-                last_drive_input: self.last_drive_input,
+                last_gas_input: self.last_gas_input,
                 ..Default::default()
             };
         } else if elapsed >= Duration::from_millis(8) {
@@ -3350,13 +3352,13 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     );
     let driving = is_driving_seat(seat);
     let cinematic = driving && any_cinematic;
-    // Gas/brake (throttle) held this poll, mouse fire and native aim aside:
-    // timestamps the standing-vehicle estimate for `eval_pad_at`.
-    let drive_input = b.axes[0].iter().copied().any(|vk| {
-        !is_mouse_button(vk) && !(b.native_actions.enabled && vk == b.native_actions.vehicle_aim) && held(vk)
-    }) || b.axes[1].iter().copied().any(|vk| !is_mouse_button(vk) && held(vk));
-    if drive_input {
-        m.last_drive_input = Some(now);
+    // Gas (throttle) held this poll, mouse fire aside: timestamps the
+    // standing-vehicle estimate for `eval_pad_at`. The brake is not
+    // counted — holding it at a fuel pump is standing there, and Space
+    // must already be X in that moment.
+    let gas_input = b.axes[1].iter().copied().any(|vk| !is_mouse_button(vk) && held(vk));
+    if gas_input {
+        m.last_gas_input = Some(now);
     }
     m.phone.update(
         b.buttons.iter().any(|&(vk, bit)| bit == UP && vk != 0 && held(vk)),
@@ -3384,7 +3386,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     gameplay_controls.aircraft_native_yaw = b.native_actions.enabled
         && seat == Seat::AircraftPilot && crate::native_actions::aircraft_yaw_bound();
     gameplay_controls.phone_open = m.phone.open;
-    gameplay_controls.vehicle_stationary = vehicle_stationary(m.last_drive_input, now, seat);
+    gameplay_controls.vehicle_stationary = vehicle_stationary(m.last_gas_input, now, seat);
     // Menus, quick navigation, F5 and physical pads retain their own icons.
     let route_driving = routes_driving(seat, in_world, radial_wheel, quick_nav, any_cinematic);
     let selected = if (on_foot && b.auto_pad_layout) || route_driving {
