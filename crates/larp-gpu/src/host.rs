@@ -9777,6 +9777,17 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: FastSet<(usize, usize, usize)>,
+    /// GPU-write ranges already declared by this recording, keyed by
+    /// (host copy, address, bytes, refresh epoch, that copy's touch
+    /// serial): a repeat declaration is a no-op in `Shadow::writing`
+    /// only while nothing intervened that could change its outcome —
+    /// a title copy or run (epoch) or a refresh/exact of the same copy
+    /// (serial). See `HostList::defer_gpu_write`.
+    gpu_written: FastSet<(usize, usize, usize, u64, u64)>,
+    /// Refresh/exact steps pushed per host copy (by pointer): the
+    /// serial in `gpu_written` keys. Bumped only when such a step is
+    /// actually pushed, so a deduped refresh does not split repeats.
+    shadow_touches: FastMap<usize, u64>,
     /// Textures the list has used ([`HostList::first_use`]).
     textures: FastSet<usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -9843,6 +9854,7 @@ impl DeferredRefreshBatch<'_> {
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if self.deferred.refreshed.insert(key) {
             self.deferred.copies.push(Step::Refresh(shadow.clone(), address, len, ask));
+            self.deferred.touch_shadow(shadow);
         }
     }
 
@@ -9925,6 +9937,14 @@ impl Deferred {
         self.budget_zeroed = false;
     }
 
+    /// One more refresh/exact step pushed for this copy: GPU-write
+    /// repeats declared before it no longer dedup against repeats
+    /// declared after it (the refresh flushes and may close ranges the
+    /// repeat would snapshot or un-close).
+    fn touch_shadow(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+        *self.shadow_touches.entry(std::sync::Arc::as_ptr(shadow) as usize).or_default() += 1;
+    }
+
     fn note_gpu_write(&mut self, address: usize, len: usize) {
         let end = address.saturating_add(len);
         if address >= end {
@@ -9956,6 +9976,8 @@ impl Deferred {
             copies_held,
             held,
             refreshed,
+            gpu_written,
+            shadow_touches,
             textures,
             writes,
             backs,
@@ -9983,6 +10005,8 @@ impl Deferred {
         copies_held.reuse();
         held.reuse();
         refreshed.reuse();
+        gpu_written.reuse();
+        shadow_touches.reuse();
         textures.reuse();
         writes.reuse();
         backs.reuse();
@@ -19836,6 +19860,7 @@ impl HostList {
             .copies
             .push(Step::Copy(dst as usize, src as usize, len, from));
         deferred.refreshed.clear();
+        deferred.gpu_written.clear();
         self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -20136,6 +20161,7 @@ impl HostList {
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len, ask));
+            deferred.touch_shadow(shadow);
         }
     }
 
@@ -20162,11 +20188,21 @@ impl HostList {
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len | 1 << 63);
         if deferred.refreshed.insert(key) {
             deferred.copies.push(Step::Exact(shadow.clone(), address, len, ask));
+            deferred.touch_shadow(shadow);
         }
     }
 
     /// Shaders of the list write `[address, address + len)` of a buffer's
     /// host copy: copied back into title memory once the list has run.
+    ///
+    /// A repeat declaration of the same range is skipped only when the
+    /// key proves nothing intervened that could change what the repeat
+    /// would do at submission: the refresh epoch (bumped by title
+    /// copies and runs, which rewrite title memory or end refreshes)
+    /// and the copy's touch serial (bumped by refreshes/exacts of this
+    /// copy, which flush gathered refreshes and may close the range).
+    /// Repeats separated by either are kept, as `Shadow::writing`
+    /// would then flush, un-close or snapshot afresh.
     pub(crate) fn defer_gpu_write(
         &self,
         shadow: &std::sync::Arc<crate::shadow::Shadow>,
@@ -20174,7 +20210,17 @@ impl HostList {
         len: usize,
     ) {
         let mut deferred = self.deferred();
-        deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
+        let copy = std::sync::Arc::as_ptr(shadow) as usize;
+        let key = (
+            copy,
+            address,
+            len,
+            self.refresh_epoch.load(Ordering::Relaxed),
+            deferred.shadow_touches.get(&copy).copied().unwrap_or(0),
+        );
+        if deferred.gpu_written.insert(key) {
+            deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
+        }
         deferred.note_gpu_write(address, len);
         self.mark_dirty(DIRTY_GPU_WRITES);
     }
@@ -20780,6 +20826,7 @@ impl HostList {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.refreshed.clear();
+        deferred.gpu_written.clear();
         self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -27898,6 +27945,34 @@ mod removal_report_tests {
         list.defer_gpu_write(&shadow, base + 48, 8);
         assert!(!list.defers_gpu_write(base + 16, 16));
         assert!(list.defers_gpu_write(base + 48, 8));
+        list.close();
+        list.release();
+        crate::shadow::unregister(1, base as u64);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an isolated D3D12 device and buffer registry"]
+    fn deferred_gpu_write_dedup_distinguishes_intervening_work() {
+        let list = host().expect("D3D12 host").new_list().unwrap();
+        let bytes = [0u8; 512];
+        let base = bytes.as_ptr() as usize;
+        crate::shadow::register(1, base as u64, bytes.len() as u64);
+        let shadow = crate::shadow::find(base as u64, 64).unwrap();
+        let gpu_writes = |list: &HostList| {
+            list.deferred().copies.iter().filter(|s| matches!(s, Step::GpuWrite(..))).count()
+        };
+        list.defer_gpu_write(&shadow, base + 16, 16);
+        list.defer_gpu_write(&shadow, base + 16, 16);
+        assert_eq!(gpu_writes(&list), 1, "an immediate repeat is deduped");
+        list.defer(|| {});
+        list.defer_gpu_write(&shadow, base + 16, 16);
+        assert_eq!(gpu_writes(&list), 2, "a run between repeats keeps the second");
+        list.defer_refresh(&shadow, base + 32, 16, Ask::sized(Who::Fill, 16));
+        list.defer_gpu_write(&shadow, base + 16, 16);
+        assert_eq!(gpu_writes(&list), 3, "a refresh of the copy between repeats keeps the second");
+        list.defer_gpu_write(&shadow, base + 16, 16);
+        assert_eq!(gpu_writes(&list), 3, "and the next immediate repeat dedups again");
         list.close();
         list.release();
         crate::shadow::unregister(1, base as u64);
