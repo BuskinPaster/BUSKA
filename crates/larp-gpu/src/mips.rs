@@ -2989,12 +2989,17 @@ fn kept_budget(figures: Option<crate::cardmem::Figures>, cap: Option<u64>) -> Op
     // room here too drains reusable mips before the ordinary margin (#4993).
     let target = f.base_target();
     let asked = f.used.saturating_add(f.reserve()).saturating_sub(target);
-    Some((kept_limit(target, cap), asked))
+    Some((kept_limit(target, f.budget, cap), asked))
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
-fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
-    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+/// Cards under 10 GiB hold a smaller kept-mips cache (divisor 32 against
+/// 24): their pressure is what the ceiling exists for, and a dropped
+/// texture re-detiles from the same bytes when it returns, so the cost
+/// is a later finest mip, not a different picture.
+fn kept_limit(target: u64, budget: u64, cap: Option<u64>) -> u64 {
+    let divisor = if budget < (10 << 30) { 32 } else { 24 };
+    cap.unwrap_or_else(|| (target / divisor).clamp(128 << 20, 512 << 20))
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
@@ -5289,11 +5294,42 @@ mod kept_limit_tests {
 
         assert_eq!((base >> 20, target >> 20), (6965, 6517));
         assert_eq!((f.used + f.reserve() - target) >> 20, 330);
-        assert_eq!(default, Some((base / 24, 0)));
+        // Under 10 GiB the divisor is 32, not 24.
+        assert_eq!(default, Some(((base / 32).clamp(128 << 20, 512 << 20), 0)));
         assert_eq!(capped, Some((512 << 20, 0)));
         // At the base target, existing heap holes covering the reserve suffice.
         let (_, asked) = in_reserve.unwrap();
         assert_eq!(kept_deficit(asked, 0, f.reserve()), 0);
+    }
+
+    #[test]
+    fn kept_limit_divisor_follows_the_card_budget() {
+        // Under 10 GiB the ceiling is target/32; at 12 GiB it stays target/24.
+        let small = Figures { budget: 7190 << 20, system: 7190 << 20, used: 0 };
+        let (limit_small, _) = kept_budget(Some(small), None).unwrap();
+        assert_eq!(limit_small, (small.base_target() / 32).clamp(128 << 20, 512 << 20));
+        let large = Figures { budget: 12 << 30, system: 12 << 30, used: 0 };
+        let (limit_large, _) = kept_budget(Some(large), None).unwrap();
+        assert_eq!(limit_large, (large.base_target() / 24).clamp(128 << 20, 512 << 20));
+        assert!(limit_small < limit_large);
+        // An explicit cap still wins on either card.
+        assert_eq!(kept_budget(Some(small), Some(64 << 20)).unwrap().0, 64 << 20);
+    }
+
+    #[test]
+    fn a_smaller_limit_evicts_even_when_heap_holes_cover_the_deficit() {
+        // The limit trim runs before (and independently of) the
+        // holes-credited deficit trim: holes never keep kept bytes
+        // above the ceiling.
+        let mut store = super::Store::default();
+        keep(&mut store, 1, 300 << 20);
+        let budget = 7190 << 20;
+        store.trim_at(10, 1, || (1, Some(Figures { budget, system: budget, used: 0 })));
+        assert_eq!(
+            store.limit,
+            (Figures { budget, system: budget, used: 0 }.base_target() / 32).clamp(128 << 20, 512 << 20)
+        );
+        assert!(store.kept.is_empty(), "300 MiB kept over a ~218 MiB limit is dropped whole");
     }
 
     #[test]
@@ -5320,7 +5356,7 @@ mod kept_limit_tests {
             for cap in [None, Some(0), Some(512 << 20)] {
                 let asked = used.saturating_add(f.reserve()).saturating_sub(f.target());
                 let result = kept_budget(Some(Figures { used, ..f }), cap);
-                assert_eq!(result, Some((kept_limit(f.target(), cap), asked)));
+                assert_eq!(result, Some((kept_limit(f.target(), f.budget, cap), asked)));
             }
         }
     }
@@ -5358,7 +5394,7 @@ mod kept_limit_tests {
     fn a_new_card_sample_rechecks_the_kept_limit_during_a_long_frame() {
         let mut store = super::Store::default();
         let card = |budget| Figures { budget, system: budget, used: 0 };
-        let limit = |budget| kept_limit(card(budget).base_target(), kept_cap());
+        let limit = |budget| kept_limit(card(budget).base_target(), budget, kept_cap());
 
         // Reading the card can itself refresh the sample.
         store.trim_at(10, 1, || (2, Some(card(16 << 30))));
@@ -5497,17 +5533,18 @@ mod kept_limit_tests {
         for mib in [max + 1, max + 2, u64::MAX] {
             let cap = super::parse_kept_cap(&mib.to_string());
             assert_eq!(cap, None);
-            assert_eq!(kept_limit(12 << 30, cap), 512 << 20);
+            assert_eq!(kept_limit(12 << 30, 16 << 30, cap), 512 << 20);
         }
     }
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
-        assert_eq!(kept_limit(0, None), 128 << 20);
-        assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
-        assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
-        assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
-        assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
+        assert_eq!(kept_limit(0, 8 << 30, None), 128 << 20);
+        assert_eq!(kept_limit(7680 << 20, 16 << 30, None), 320 << 20);
+        assert_eq!(kept_limit(7680 << 20, 8 << 30, None), 240 << 20);
+        assert_eq!(kept_limit(u64::MAX, 16 << 30, None), 512 << 20);
+        assert_eq!(kept_limit(7680 << 20, 8 << 30, Some(0)), 0);
+        assert_eq!(kept_limit(7680 << 20, 8 << 30, Some(1024 << 20)), 1024 << 20);
     }
 }
 
