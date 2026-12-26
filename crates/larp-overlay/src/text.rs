@@ -57,10 +57,30 @@ impl Face {
         });
         &FONTS[self as usize]
     }
+
+    /// The fallback face for glyphs Archivo lacks (Cyrillic): Inter,
+    /// subset to the overlay's character set. Upright even for the
+    /// italic faces; a Cyrillic glyph at the right weight reads better
+    /// than a missing one.
+    fn fallback(self) -> &'static FontRef<'static> {
+        static FONTS: LazyLock<[FontRef<'static>; 2]> = LazyLock::new(|| {
+            [
+                FontRef::try_from_slice(include_bytes!("../assets/FallbackRegular.ttf"))
+                    .expect("embedded fallback font"),
+                FontRef::try_from_slice(include_bytes!("../assets/FallbackBold.ttf"))
+                    .expect("embedded fallback font"),
+            ]
+        });
+        &FONTS[match self {
+            Face::Regular | Face::ItalicBold => 0,
+            _ => 1,
+        }]
+    }
 }
 
 enum Mark {
-    Glyph(GlyphId),
+    /// A glyph, and whether it came from the fallback face.
+    Glyph(GlyphId, bool),
     Arrow { left: bool },
 }
 
@@ -68,16 +88,18 @@ enum Mark {
 // at paint time, so changing the output scale cannot change a line break.
 #[derive(Clone, Copy)]
 struct Pen {
+    face: Face,
     font: &'static FontRef<'static>,
     unit: f32,
     tracking: f32,
-    previous: Option<GlyphId>,
+    previous: Option<(GlyphId, bool)>,
     advance: f32,
 }
 
 impl Pen {
     fn new(style: TextStyle) -> Self {
         Self {
+            face: style.face,
             font: style.face.font(),
             unit: style.size.max(0.0) / EM,
             tracking: if style.face == Face::ItalicBlack { -0.01 * EM } else { 0.0 },
@@ -90,6 +112,10 @@ impl Pen {
         self.advance * self.unit
     }
 
+    fn font_of(&self, fallback: bool) -> &'static FontRef<'static> {
+        if fallback { self.face.fallback() } else { self.font }
+    }
+
     fn push(&mut self, c: char) -> (Mark, f32) {
         if matches!(c, '←' | '→') {
             let x = self.width();
@@ -97,16 +123,27 @@ impl Pen {
             self.advance += EM;
             return (Mark::Arrow { left: c == '←' }, x);
         }
-        let mut id = self.font.glyph_id(c);
+        let (mut id, mut fallback) = (self.font.glyph_id(c), false);
         if id.0 == 0 {
-            id = self.font.glyph_id('?');
+            let fb = self.face.fallback().glyph_id(c);
+            if fb.0 != 0 {
+                (id, fallback) = (fb, true);
+            } else {
+                id = self.font.glyph_id('?');
+            }
         }
-        if let Some(previous) = self.previous.replace(id) {
-            self.advance += self.font.kern_unscaled(previous, id) + self.tracking;
+        let font = self.font_of(fallback);
+        // Advances and kerns convert to Archivo design units (EM=1000):
+        // the fallback face's units per em differ.
+        let to_em = EM / font.units_per_em().unwrap_or(1000.0);
+        if let Some((previous, was_fallback)) = self.previous.replace((id, fallback)) {
+            if was_fallback == fallback {
+                self.advance += font.kern_unscaled(previous, id) * to_em + self.tracking;
+            }
         }
         let x = self.width();
-        self.advance += self.font.h_advance_unscaled(id);
-        (Mark::Glyph(id), x)
+        self.advance += font.h_advance_unscaled(id) * to_em;
+        (Mark::Glyph(id, fallback), x)
     }
 }
 
@@ -189,6 +226,8 @@ struct Key {
     face: Face,
     size_bits: u32,
     glyph: GlyphId,
+    /// From the fallback face (the primary lacks the glyph).
+    fallback: bool,
     quarter: u8,
 }
 
@@ -202,9 +241,17 @@ struct Mask {
 
 impl Mask {
     fn rasterize(key: Key) -> Self {
-        let font = key.face.font();
+        let font = if key.fallback { key.face.fallback() } else { key.face.font() };
         // ab_glyph's scale is ascent minus descent, not the em size.
-        let scale = f32::from_bits(key.size_bits) * font.height_unscaled() / EM;
+        // The fallback face is scaled by Archivo's own height ratio
+        // (1088/1000) so its glyphs match the advances `Pen` measured
+        // in Archivo design units; the primary formula is unchanged
+        // for Archivo (its units per em are EM).
+        let scale = if key.fallback {
+            f32::from_bits(key.size_bits) * 1088.0 / EM
+        } else {
+            f32::from_bits(key.size_bits) * font.height_unscaled() / font.units_per_em().unwrap_or(1000.0)
+        };
         let glyph = key.glyph.with_scale_and_position(scale, point(f32::from(key.quarter) * 0.25, 0.0));
         let Some(outline) = font.outline_glyph(glyph) else {
             return Self::default(); // Spaces.
@@ -300,12 +347,13 @@ pub(crate) fn draw(canvas: &mut Canvas, at: Point, text: &str, style: TextStyle,
             let (mark, offset) = pen.push(c);
             let x = at.x + offset;
             match mark {
-                Mark::Glyph(glyph) => {
+                Mark::Glyph(glyph, fallback) => {
                     let quarters = (x * scale * 4.0).round() as i32;
                     let key = Key {
                         face: style.face,
                         size_bits: pixels.to_bits(),
                         glyph,
+                        fallback,
                         quarter: quarters.rem_euclid(4) as u8,
                     };
                     cache.paint(key, canvas, quarters.div_euclid(4), y, colour);
@@ -338,6 +386,17 @@ mod tests {
             for c in "×°…’“”–↑↓".chars() {
                 assert_ne!(face.font().glyph_id(c).0, 0);
             }
+        }
+    }
+
+    #[test]
+    fn cyrillic_falls_back_instead_of_the_missing_glyph() {
+        // Archivo has no Cyrillic; the fallback face supplies it, so a
+        // Russian word measures as itself, not as question marks.
+        for face in FACES {
+            let style = TextStyle::new(face, 15.5);
+            assert!(measure("Привет", style) > 0.0, "{face:?}");
+            assert_ne!(measure("Привет", style), measure("??????", style), "{face:?}");
         }
     }
 
