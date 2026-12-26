@@ -677,7 +677,7 @@ fn pad_settings_and_f7_still_work_without_mouse_and_keyboard() {
 
 #[test]
 fn a_controller_action_row_binds_the_next_button_pressed_and_swaps_like_a_key_row() {
-    if !isolated(&[]) { return }
+    if !isolated(&[("LARP_GAME_LANGUAGE", "en-US")]) { return }
     let mut s = menu_with_options();
     s.path = std::env::temp_dir().join(format!("larp-pad-bind-menu-{}.ini", std::process::id()));
     std::fs::write(&s.path, "[picture]\n").unwrap();
@@ -987,6 +987,7 @@ fn flying_rows_follow_aircraft_bumper_yaw() {
         ("LARP_MNK", "1"),
         ("LARP_MNK_BINDINGS", bindings.to_str().unwrap()),
         ("LARP_DATA_DIR", own.to_str().unwrap()),
+        ("LARP_GAME_LANGUAGE", "en-US"),
     ]);
     std::fs::remove_dir_all(&own).unwrap();
     if parent { return }

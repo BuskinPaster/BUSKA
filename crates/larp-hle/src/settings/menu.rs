@@ -4,6 +4,7 @@
 mod catalog;
 mod change;
 mod controls;
+mod ru;
 mod framegen;
 mod input;
 mod mouse;

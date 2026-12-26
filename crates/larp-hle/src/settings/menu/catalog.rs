@@ -245,14 +245,44 @@ const SWIMMING: &str = "Swimming uses your On foot buttons. Changing one here ch
 /// The row that puts every action back on its own button, in every set.
 pub(super) const RESET_BUTTONS: u8 = u8::MAX;
 
+/// Whether the F10 menu speaks Russian: the game's text language
+/// (the `LARP_GAME_LANGUAGE` override, else the Windows user locale)
+/// is Russian. Other languages keep the English words for now; the
+/// tables in `ru` are the pattern to follow.
+pub(super) fn menu_ru() -> bool {
+    static RU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *RU.get_or_init(|| {
+        let primary = crate::modules::kernel::game_language_override()
+            .and_then(|t| t.split(['-', '_']).next())
+            .map(str::to_ascii_lowercase)
+            .or_else(crate::modules::kernel::system_language_primary);
+        primary.as_deref() == Some("ru")
+    })
+}
+
 /// The words of row `at` of the Controller tab.
 pub(super) fn pad_words(at: u8) -> Words {
     match PAD_ACTIONS.get(usize::from(at)) {
-        Some(a) => a.words,
-        None => Words {
-            label: "Reset controller buttons",
-            about: "Puts every action back on its own button, on foot and in every vehicle.",
-        },
+        Some(a) => {
+            if menu_ru() {
+                if let Some(ru) = super::ru::ru_pad(at) {
+                    return ru;
+                }
+            }
+            a.words
+        }
+        None => {
+            if menu_ru() {
+                return Words {
+                    label: "Сброс кнопок контроллера",
+                    about: "Возвращает каждое действие на свою кнопку: пешком и в любом транспорте.",
+                };
+            }
+            Words {
+                label: "Reset controller buttons",
+                about: "Puts every action back on its own button, on foot and in every vehicle.",
+            }
+        }
     }
 }
 
@@ -699,13 +729,20 @@ options! {
 }
 
 pub(super) fn words(key: &str) -> Words {
-    if let Some(e) = entry(key) {
-        return e.words;
+    let en = if let Some(e) = entry(key) {
+        e.words
+    } else {
+        match definitions().find(|s| s.key == key) {
+            Some(s) => Words { label: s.label, about: s.about },
+            None => Words { label: "", about: "" },
+        }
+    };
+    if menu_ru() {
+        if let Some(ru) = super::ru::ru_words(key, en.label) {
+            return ru;
+        }
     }
-    match definitions().find(|s| s.key == key) {
-        Some(s) => Words { label: s.label, about: s.about },
-        None => Words { label: "", about: "" },
-    }
+    en
 }
 
 pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {

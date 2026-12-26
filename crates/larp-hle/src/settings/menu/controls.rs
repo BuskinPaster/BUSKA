@@ -179,6 +179,11 @@ fn entry(id: Id) -> (&'static str, &'static str, Field) {
 }
 
 fn binding_words(meta: &mnk::ControlMeta) -> (&'static str, &'static str) {
+    if super::catalog::menu_ru() {
+        if let Some(ru) = super::ru::ru_binding(meta.key) {
+            return ru;
+        }
+    }
     macro_rules! help {
         ($($about:literal)?) => { concat!($($about, " ",)? "Click the key, then press the new one. Esc cancels.") };
     }
@@ -230,6 +235,11 @@ fn binding_words(meta: &mnk::ControlMeta) -> (&'static str, &'static str) {
 }
 
 pub(super) fn words(id: Id) -> (&'static str, &'static str) {
+    if super::catalog::menu_ru() {
+        if let Some(ru) = super::ru::ru_control(id) {
+            return ru;
+        }
+    }
     let (label, about, _) = entry(id);
     (label, about)
 }

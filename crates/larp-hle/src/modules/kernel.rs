@@ -523,6 +523,22 @@ pub(crate) fn game_language_override() -> Option<&'static str> {
     .as_deref()
 }
 
+/// The host Windows user locale's primary language subtag, lowercased
+/// (e.g. `"ru"`), for callers that localize by the game's language
+/// without the override above.
+pub(crate) fn system_language_primary() -> Option<String> {
+    let mut buf = [0u16; 128];
+    let n = host!(
+        "kernelbase.dll",
+        "GetUserDefaultLocaleName": extern "system" fn(*mut u16, i32) -> i32
+    )(buf.as_mut_ptr(), buf.len() as i32);
+    if n <= 1 {
+        return None;
+    }
+    let text = String::from_utf16_lossy(&buf[..(n - 1) as usize]);
+    text.split(['-', '_']).next().map(|p| p.to_ascii_lowercase())
+}
+
 /// Writes `locale` as NUL-terminated UTF-16 into `out[..cap]`, returning the
 /// number of UTF-16 code units written (including NUL) or `0` on insufficient buffer.
 fn write_locale_wide(locale: &str, out: *mut u16, cap: i32) -> i32 {
