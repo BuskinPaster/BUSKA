@@ -1114,6 +1114,15 @@ fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
         let skip_quad = p.base.is_some() && !p.lasting() && !quad_variant_waits();
         if !skip_quad && (!p.is_async_geometry() || wait_all_graphics()) {
             wait_for(p, frame);
+        } else if !skip_quad && p.is_async_geometry() {
+            // Depth-tested geometry (vehicles, props) used to be dropped
+            // every frame until its pipeline landed: a car crossing the
+            // view inside the compile window never appeared at all. The
+            // budgeted wait bounds any stall to this frame's remaining
+            // budget and claims an inline make when workers are busy;
+            // if it still is not ready, the draw drops this frame only,
+            // as before.
+            wait(p, frame);
         }
     } else {
         wait(p, frame);
