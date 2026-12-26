@@ -1,4 +1,4 @@
-//! On by default (`LARP_SUBMIT_AHEAD=0` turns it off): offloads the title's queue submissions and
+//! Opt-in `LARP_SUBMIT_AHEAD=1`: offloads the title's queue submissions and
 //! subsequent queue `Signal`/`Wait` calls onto a dedicated layer thread
 //! (`larp-submit-ahead`), preserving strict call order while letting the
 //! title's `ExecuteCommandLists` return as soon as host-side command lists are
@@ -49,18 +49,17 @@ use std::time::Instant;
 /// Maximum queued calls before the title thread waits for room (counted).
 const MOST_QUEUED: usize = 64;
 
-/// Whether a switch value turns the (default-on) feature off.
-fn refused_value(v: &str) -> bool {
+/// Whether an opt-in switch value enables the feature (`1`, `on`, `true`).
+fn opted_value(v: &str) -> bool {
     let v = v.trim();
-    v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no")
+    v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
 }
 
-/// Whether submit-ahead is active: on by default, `LARP_SUBMIT_AHEAD=0`
-/// (or off/false/no) turns it off; it also stays off with GPU timing.
+/// Whether `LARP_SUBMIT_AHEAD=1` is active (opt-in, default off).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| refused_value(&v)) {
+        if !std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| opted_value(&v)) {
             return false;
         }
         if !crate::host::late() {
@@ -68,8 +67,8 @@ pub(crate) fn on() -> bool {
             return false;
         }
         tracing::info!(
-            "submit ahead (on by default): title queue calls run in order on larp-submit-ahead; \
-             ExecuteCommandLists returns once host lists are detached (LARP_SUBMIT_AHEAD=0 turns it off)"
+            "submit ahead (LARP_SUBMIT_AHEAD=1): title queue calls run in order on larp-submit-ahead; \
+             ExecuteCommandLists returns once host lists are detached"
         );
         true
     })
@@ -318,21 +317,21 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Drain, Work, push, refused_value, wait_all};
+    use super::{Drain, Work, opted_value, push, wait_all};
     use std::sync::{Arc, Mutex};
 
     #[test]
-    fn opt_out_parsing_accepts_expected_values() {
-        assert!(refused_value("0"));
-        assert!(refused_value(" off "));
-        assert!(refused_value("OFF"));
-        assert!(refused_value("false"));
-        assert!(refused_value("no"));
-        assert!(!refused_value("1"));
-        assert!(!refused_value("on"));
-        assert!(!refused_value("true"));
-        assert!(!refused_value(""));
-        assert!(!refused_value("2"));
+    fn opt_in_parsing_accepts_expected_values() {
+        assert!(opted_value("1"));
+        assert!(opted_value(" 1 "));
+        assert!(opted_value("on"));
+        assert!(opted_value("ON"));
+        assert!(opted_value("true"));
+        assert!(!opted_value("0"));
+        assert!(!opted_value("off"));
+        assert!(!opted_value("false"));
+        assert!(!opted_value(""));
+        assert!(!opted_value("2"));
     }
 
     /// Calls run in strict FIFO order even past a full line, and `wait_all` waits for completion.
