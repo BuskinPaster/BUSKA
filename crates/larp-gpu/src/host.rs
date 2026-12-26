@@ -2150,8 +2150,10 @@ pub(crate) fn available_commit_headroom() -> Option<u64> {
 }
 
 /// Optional card mirrors only. Adapted from dazacode's VODKA #919
-/// (LarpCity #1162, Kelvaroq 0091/0099). Opt in with a positive MiB
-/// count. A system-only mirror can itself need a CPU snapshot on writes.
+/// (LarpCity #1162, Kelvaroq 0091/0099). 768 MiB by default when unset
+/// (`LARP_HOST_RAM_FLOOR_MB=0` disables): below that much free RAM no
+/// new card copies are placed. A system-only mirror can itself need a
+/// CPU snapshot on writes, which a low-RAM moment cannot afford.
 fn host_ram_floor_mb(value: Option<&str>) -> u64 {
     value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(1 << 26)
 }
@@ -2163,7 +2165,10 @@ static SHADOW_RAM_LOW: AtomicBool = AtomicBool::new(false);
 /// so the gate can reopen. A failed query leaves placement unrestricted.
 pub(crate) fn sample_shadow_ram(have_windows: bool) -> Option<u64> {
     static FLOOR: OnceLock<u64> = OnceLock::new();
-    let floor = *FLOOR.get_or_init(|| host_ram_floor_mb(std::env::var("LARP_HOST_RAM_FLOOR_MB").ok().as_deref()));
+    let floor = *FLOOR.get_or_init(|| match std::env::var("LARP_HOST_RAM_FLOOR_MB") {
+        Ok(v) => host_ram_floor_mb(Some(&v)),
+        Err(_) => 768,
+    });
     update_shadow_ram(&SHADOW_RAM_LOW, floor, have_windows, available_physical_ram)
 }
 
