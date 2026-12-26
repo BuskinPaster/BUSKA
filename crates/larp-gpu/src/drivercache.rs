@@ -941,7 +941,15 @@ fn run(schedule: Schedule, mut adaptive: bool) {
             tracing::debug!(look, "driver shader cache: skipping trim while startup probe is active");
             return false;
         };
-        let retrim = take_retrim(look) | take_critical(&CRITICAL, look, ram_low);
+        let critical = take_critical(&CRITICAL, look, ram_low);
+        // Re-trimming every earlier view re-maps gigabytes of DXCache
+        // file while pipeline creations are running; under RAM pressure
+        // that page traffic stalls the creations it meant to feed
+        // (multi-second waits on first-use pipelines, e.g. a screen
+        // opening). Fresh views still trim below; earlier views wait
+        // for an idle pass (the next long wait asks again). Critical
+        // passes (RAM low) still trim: returning RAM is their point.
+        let retrim = (take_retrim(look) || critical) && (critical || !bulk_building());
         let done = &mut state.done;
         let views = find();
         done.retain(|view| views.contains(view));
