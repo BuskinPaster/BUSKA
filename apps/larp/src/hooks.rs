@@ -3378,13 +3378,17 @@ unsafe fn eligibility_job(job: *const u32, count: impl Fn(u32) -> u32) -> [u32; 
     unsafe {
         local[FRESH] = count(job.add(FRESH).read_unaligned());
         local[ENTRIES] = count(job.add(ENTRIES).read_unaligned());
-        local[PAGES] = job.add(PAGES).read_unaligned();
+        // Pages scale with the rest: unscaled, the page limit silently
+        // caps the scaled allowance (blur at speed despite fresh/entry
+        // headroom). The scale itself is inactive under memory
+        // pressure, which is what the page limit protects against.
+        local[PAGES] = count(job.add(PAGES).read_unaligned());
     }
     local
 }
 
 #[test]
-fn eligibility_job_only_transforms_the_two_request_counts() {
+fn eligibility_job_transforms_all_three_counts() {
     let mut job = [0xdead_beef; 0x94 / 4];
     job[0x70 / 4] = 1536;
     job[0x74 / 4] = 1025;
@@ -3395,7 +3399,7 @@ fn eligibility_job_only_transforms_the_two_request_counts() {
     assert_eq!(job, before);
     let mut expected = [0; 0x94 / 4];
     expected[0x70 / 4] = 512;
-    expected[0x74 / 4] = 1025;
+    expected[0x74 / 4] = 341;
     expected[0x90 / 4] = 127;
     assert_eq!(local, expected);
 }
@@ -3468,7 +3472,11 @@ extern "system" fn mip_set_band(owner: u64, band: u64) -> u64 {
 /// Install one eligibility detour for adaptive limits and/or diagnostics.
 /// Only diagnostics follow the other decisions. Call before the title runs.
 pub fn mip_counts(blake3_hex: &str, base: usize) {
-    let adaptive = std::env::var("LARP_ADAPTIVE_MIP_LIMITS").as_deref() == Ok("1");
+    // On by default: the scale only engages after two slow frames and
+    // disengages under memory pressure (see `mip_limits::scale`), so
+    // native limits hold whenever the pool is the constraint.
+    // `LARP_ADAPTIVE_MIP_LIMITS=0` opts back out.
+    let adaptive = std::env::var("LARP_ADAPTIVE_MIP_LIMITS").map_or(true, |v| v.trim() != "0");
     if !adaptive && !cfg!(feature = "diagnostics") {
         return;
     }

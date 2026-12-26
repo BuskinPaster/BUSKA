@@ -338,14 +338,17 @@ static BAND_CALLS: AtomicU64 = AtomicU64::new(0);
 ///
 /// Each step changes the request by at most one mip per band. The
 /// stream_band hook saturates at band 0. Only emergency pressure takes
-/// two mips off band 3 (#1905).
+/// a mip off band 3 (#1905).
 pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
     const DROPS: [[u32; 4]; MOST_PRESSURE as usize + 1] = [
         [0, 0, 0, 0],
         [1, 1, 0, 0],
         [2, 1, 1, 0],
-        [3, 2, 1, 1],
-        [3, 2, 2, 2],
+        // Band 3 (nearest, finest) keeps its detail until the emergency
+        // level: dropping it at level 3 blurred what is in front of the
+        // camera for as long as the pressure held.
+        [3, 2, 1, 0],
+        [3, 2, 2, 1],
     ];
     DROPS[level.min(MOST_PRESSURE) as usize][band.min(3) as usize]
 }
@@ -429,7 +432,7 @@ const CARD_OVER: u32 = 2;
 const EMERGENCY: u32 = 3;
 const SUSTAINED_FRAMES: u64 = 300;
 const RAISE_FRAMES: u32 = 8;
-const LOWER_FRAMES: u32 = 150;
+const LOWER_FRAMES: u32 = 75;
 const BOUNCE_FRAMES: u32 = 300;
 // Leaving level 3 resets the margin streak. Returning on sustained
 // pressure takes SUSTAINED_FRAMES + RAISE_FRAMES - 1 frames (307).
@@ -1417,8 +1420,8 @@ mod tests {
             (0, [0, 0, 0, 0], [0, 1, 2, 3]),
             (1, [1, 1, 0, 0], [0, 0, 2, 3]),
             (2, [2, 1, 1, 0], [0, 0, 1, 3]),
-            (3, [3, 2, 1, 1], [0, 0, 1, 2]),
-            (4, [3, 2, 2, 2], [0, 0, 0, 1]),
+            (3, [3, 2, 1, 0], [0, 0, 1, 3]),
+            (4, [3, 2, 2, 1], [0, 0, 0, 2]),
         ] {
             let drops = bands.map(|band| adaptive_drop(level, band));
             assert_eq!(drops, expected, "level {level}");
@@ -1519,7 +1522,7 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_pool_recovers_every_150_calm_frames_at_or_below_target() {
+    fn a_busy_pool_recovers_every_75_calm_frames_at_or_below_target() {
         let card = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
         let sample = |used| Sample {
             pool_milli: 920,
@@ -1529,10 +1532,10 @@ mod tests {
         for used in [card.target(), card.target() - 1] {
             let mut p = Pressure::default();
             assert_eq!(run(&mut p, sample(card.budget + 1), RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
-            assert_eq!(adaptive_drop(p.level, 3), 2);
+            assert_eq!(adaptive_drop(p.level, 3), 1);
             assert!(run(&mut p, sample(card.target() + 1), 600).is_empty());
-            for (level, near_drop) in [(3, 1), (2, 0), (1, 0), (0, 0)] {
-                assert!(run(&mut p, sample(used), 149).is_empty());
+            for (level, near_drop) in [(3, 0), (2, 0), (1, 0), (0, 0)] {
+                assert!(run(&mut p, sample(used), 74).is_empty());
                 assert_eq!(p.step(sample(used)), Some(level));
                 assert_eq!(adaptive_drop(p.level, 3), near_drop);
             }
@@ -1838,10 +1841,12 @@ mod tests {
         let mut p = bounced();
         // Both emergency lowerings need 600 frames to lose a bounce.
         // After leaving level 2 the ordinary 300-frame window applies again.
-        for (level, calm) in [(3, 1200), (2, 600), (1, 600), (0, 300)] {
+        for (level, calm) in [(3, 600), (2, 600), (1, 300), (0, 300)] {
             assert!(run(&mut p, FULL, calm - 1).is_empty());
             assert_eq!(p.step(FULL), Some(level));
         }
+        // One more ordinary bounce window at level 0 decays the last bounce.
+        run(&mut p, FULL, BOUNCE_FRAMES);
         assert_eq!(p.bounces, 0);
     }
 
