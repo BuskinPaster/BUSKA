@@ -6417,10 +6417,11 @@ fn record_twin_copy(
     let whole = sub == crate::barriers::WHOLE;
     let [mips, slices, _] = depth.shape();
     let depth = &depth.texture;
+    let Some(colour_tex) = twin.colour_or_make() else { return false };
     let (from, to) = if colour {
-        (depth, &twin.colour.texture)
+        (depth, &colour_tex.texture)
     } else {
-        (&twin.colour.texture, depth)
+        (&colour_tex.texture, depth)
     };
     crate::resource::TWINS[2 + usize::from(colour)].fetch_add(1, Ordering::Relaxed);
     // shortcut: the depth plane's twin is not given the plane (that is a
@@ -6440,7 +6441,7 @@ fn record_twin_copy(
             SubresourceIndex: index,
         },
     };
-    let Some(through) = &twin.through else {
+    let Some(through) = twin.through_if_made() else {
         // SAFETY: an open list and two live textures of one shape.
         unsafe {
             if whole {
@@ -19622,7 +19623,7 @@ impl HostList {
         const UNORDERED_ACCESS: u32 = 0x8;
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
-        if twin.through.is_some() {
+        if twin.has_plane() || twin.through_if_made().is_some() {
             static PARTIAL: OnceLock<bool> = OnceLock::new();
             if sub != crate::barriers::WHOLE && !*PARTIAL.get_or_init(|| opt_flag("LARP_PLANE_RANGES")) {
                 return false;
@@ -19639,9 +19640,10 @@ impl HostList {
                 return true;
             }
         }
+        let Some(twin_colour) = twin.colour_or_make() else { return false };
         let sync = TwinSync::for_copy(
             depth.texture.as_raw() as usize,
-            twin.colour.texture.as_raw() as usize,
+            twin_colour.texture.as_raw() as usize,
             sub,
             depth.shape(),
             twin.has_plane(),
@@ -19652,7 +19654,7 @@ impl HostList {
             && self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED
         {
             static TRIM: OnceLock<bool> = OnceLock::new();
-            let allow_strip = twin.through.is_none()
+            let allow_strip = twin.through_if_made().is_none()
                 && depth.shape()[2] == 1
                 && *TRIM.get_or_init(|| opt_flag("LARP_TWIN_STRIPS"));
             let tracker = self.synced_twin.lock().unwrap_or_else(|e| e.into_inner());
@@ -19668,7 +19670,7 @@ impl HostList {
         }
         // Invalidate only proofs that mention the destination. This also
         // handles an untrackable copy or a pair sharing one resource.
-        let dest = if colour { &twin.colour.texture } else { &depth.texture };
+        let dest = if colour { &twin_colour.texture } else { &depth.texture };
         self.note_twin_write(dest.as_raw() as usize);
         self.holds_twin(twin);
         if !colour {
@@ -19678,14 +19680,14 @@ impl HostList {
             });
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
-        self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
+        self.own_use(twin_colour, if colour { COPY_DEST } else { COPY_SOURCE });
         let sub = if requested == sub && sync.is_some_and(|range| range.is_whole(depth.shape())) {
             crate::barriers::WHOLE
         } else {
             requested
         };
         let copied = record_twin_copy(&self.list, depth, twin, sub, colour);
-        self.own_use(&twin.colour, UNORDERED_ACCESS);
+        self.own_use(twin_colour, UNORDERED_ACCESS);
         if copied
             && let Some(entry) = known
         {

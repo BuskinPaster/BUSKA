@@ -2359,7 +2359,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 list.holds_twin(twin);
             }
             crate::host::order_uav_inputs(&list.list, read.twin_waits.iter().flat_map(|twin| {
-                std::iter::once(&twin.colour.texture).chain(twin.plane_if_made().map(|plane| &plane.texture))
+                twin.colour_if_made().map(|c| &c.texture).into_iter().chain(twin.plane_if_made().map(|plane| &plane.texture))
             }));
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {

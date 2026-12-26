@@ -1392,7 +1392,7 @@ impl LegacyOperand {
             }
             Self::Twin(twin) => {
                 list.holds_twin(&twin);
-                twin.colour.texture.as_raw().cast()
+                twin.colour_or_make().map_or(std::ptr::null(), |c| c.texture.as_raw().cast())
             }
         }
     }
@@ -3813,7 +3813,7 @@ mod legacy_tests {
         let native = host_barrier(&list, &uav).unwrap();
         assert_eq!(
             native.first,
-            twin.colour.texture.as_raw().cast_const().cast()
+            twin.colour_or_make().unwrap().texture.as_raw().cast_const().cast()
         );
         list.note_gpu_work();
         // SAFETY: same borrowed barrier layout as in barrier(), on an open list.
