@@ -1055,6 +1055,7 @@ export default {
   "Dynamic changes color with the game.": "In modalità Dinamico il colore cambia in base al gioco.",
   "Elapsed": "Tempo trascorso",
   "BUSKA": "BUSKA",
+  "Buska": "BUSKA",
   "Vice": "Vice",
   "Midnight plum & sunset pink": "Viola prugna e rosa del tramonto",
   "Ocean": "Oceano",

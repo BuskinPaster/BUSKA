@@ -1056,6 +1056,7 @@ export default {
   "Dynamic follows the game (police lights flash red and blue, as on PS5).": "「动态」会跟随游戏变化，例如像 PS5 版一样以红蓝交替闪烁模拟警灯。",
   "Elapsed": "耗时",
   "BUSKA": "BUSKA",
+  "Buska": "BUSKA",
   "Vice": "Vice",
   "Midnight plum & sunset pink": "午夜梅紫与晚霞粉",
   "Ocean": "海洋",

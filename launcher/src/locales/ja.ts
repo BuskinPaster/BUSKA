@@ -975,6 +975,7 @@ export default {
   "Dynamic Weather Fix (Experimental)": "動的天候の修正 (試験的)",
   "Elapsed": "経過時間",
   "BUSKA": "BUSKA",
+  "Buska": "BUSKA",
   "Vice": "バイス",
   "Midnight plum & sunset pink": "夜のプラムと夕焼けピンク",
   "Ocean": "オーシャン",

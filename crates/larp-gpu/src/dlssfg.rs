@@ -134,10 +134,15 @@ pub enum Generator {
     Dlss,
     /// AMD's, through its FidelityFX runtime ([`crate::fsrfg`]).
     Fsr,
+    /// Ours, on NVIDIA's neural frame generation through Streamline like
+    /// DLSS, but named and offered as its own choice: the count asked for
+    /// (2x to 4x) goes to `slDLSSGSetOptions` as it is, with Streamline
+    /// stepping down only where the card refuses it.
+    Buska,
 }
 
 impl Generator {
-    const BOTH: [Generator; 2] = [Generator::Dlss, Generator::Fsr];
+    const BOTH: [Generator; 3] = [Generator::Dlss, Generator::Fsr, Generator::Buska];
 
     fn index(self) -> usize {
         self as usize
@@ -147,6 +152,7 @@ impl Generator {
         match self {
             Generator::Dlss => "DLSS",
             Generator::Fsr => "FSR",
+            Generator::Buska => "BUSKA",
         }
     }
 }
@@ -155,18 +161,18 @@ impl Generator {
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
 /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 XeSS,
-/// 0 the default.
+/// 4 BUSKA, 0 the default.
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 
 /// Settings are loaded before the gameplay device is created. Only Auto
 /// and DLSS can use Streamline for the initial frame generation request.
 pub(crate) fn dlss_asked_at_start() -> bool {
-    ASKED.load(Relaxed) != 0 && matches!(ASKED_GENERATOR.load(Relaxed), 0 | 1)
+    ASKED.load(Relaxed) != 0 && matches!(ASKED_GENERATOR.load(Relaxed), 0 | 1 | 4)
 }
 
 /// [`prepare`]'s findings by generator: the most frames it generates to one
 /// of the title's, or why it is not there.
-static OFFERED: [OnceLock<Result<u32, Refusal>>; 2] = [OnceLock::new(), OnceLock::new()];
+static OFFERED: [OnceLock<Result<u32, Refusal>>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
 
 /// The versions of FSR frame generation AMD's runtime offers on the card,
 /// newest first; and the one it runs for the last context made.
@@ -174,7 +180,7 @@ static FSR_VERSIONS: OnceLock<Vec<String>> = OnceLock::new();
 static FSR_RUNS: Mutex<Option<String>> = Mutex::new(None);
 
 /// Why a generator was given up for the run, once it was.
-static GAVE_UP: [OnceLock<String>; 2] = [OnceLock::new(), OnceLock::new()];
+static GAVE_UP: [OnceLock<String>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
 
 /// Frame generation does without [`prepare`] only where the layer does not
 /// answer the title's upscaler.
@@ -223,7 +229,7 @@ fn raise_most(known: &AtomicU32, most: u32) {
 fn most_now(generator: Generator, offered: u32) -> u32 {
     let base = most_for(generator, offered, DLSS_MOST.load(Relaxed));
     match (generator, crate::streamline::stepped_down_max()) {
-        (Generator::Dlss, Some(cap)) => base.min(cap),
+        (Generator::Dlss | Generator::Buska, Some(cap)) => base.min(cap),
         _ => base,
     }
 }
@@ -233,7 +239,7 @@ fn most_now(generator: Generator, offered: u32) -> u32 {
 /// back an offered multiplier. For FSR `offered`.
 fn most_for(generator: Generator, offered: u32, said: u32) -> u32 {
     match generator {
-        Generator::Dlss => offered.max(said).min(MOST_GENERATED),
+        Generator::Dlss | Generator::Buska => offered.max(said).min(MOST_GENERATED),
         Generator::Fsr => offered,
     }
 }
@@ -244,6 +250,7 @@ fn chosen() -> Generator {
     match ASKED_GENERATOR.load(Relaxed) {
         1 => Generator::Dlss,
         2 => Generator::Fsr,
+        4 => Generator::Buska,
         _ => default_generator(),
     }
 }
@@ -278,13 +285,14 @@ pub fn ask(count: u32) -> u32 {
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 XeSS; `None`: the default, DLSS
-/// where it can generate, else FSR), from any thread at any time; taken at the
-/// title's next present (XeSS is picked up at startup by [`crate::xefg`]).
+/// Asks for a generator (1 DLSS, 2 FSR, 3 XeSS, 4 BUSKA; `None`: the
+/// default, DLSS where it can generate, else FSR), from any thread at any
+/// time; taken at the title's next present (XeSS is picked up at startup
+/// by [`crate::xefg`]).
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
-            Some(n @ (1..=3)) => n,
+            Some(n @ (1..=4)) => n,
             _ => 0,
         },
         Relaxed,
@@ -357,6 +365,9 @@ pub fn status() -> String {
     if generator == Generator::Dlss {
         return dlss_status(asked, most, active.then(|| SL_PRESENTS.load(Relaxed)));
     }
+    if generator == Generator::Buska {
+        return dlss_status(asked, most, active.then(|| SL_PRESENTS.load(Relaxed))).replacen("DLSS", "BUSKA", 1);
+    }
     let mut said = if active {
         format!("FSR generates {count} to each frame ({}x), by {}.", count + 1, fsr_version())
     } else {
@@ -414,7 +425,7 @@ pub(crate) fn dlss_wanted_count() -> u32 {
         return 0;
     }
     match wanted() {
-        (Generator::Dlss, count) => count,
+        (Generator::Dlss | Generator::Buska, count) => count,
         (Generator::Fsr, _) => 0,
     }
 }
@@ -525,7 +536,7 @@ pub fn prepare() -> Vec<String> {
     for generator in Generator::BOTH {
         let found = OFFERED[generator.index()]
             .get_or_init(|| match generator {
-                Generator::Dlss => available_dlss(),
+                Generator::Dlss | Generator::Buska => available_dlss(),
                 Generator::Fsr => available_fsr(),
             })
             .clone();
@@ -535,7 +546,7 @@ pub fn prepare() -> Vec<String> {
                 "frame generation by {name} available: at most {most} generated to each frame of the title ({}x){}",
                 most + 1,
                 match generator {
-                    Generator::Dlss => String::new(),
+                    Generator::Dlss | Generator::Buska => String::new(),
                     Generator::Fsr => format!("; versions {}", FSR_VERSIONS.get().map_or(String::new(), |v| v.join(", "))),
                 }
             ),
@@ -719,7 +730,7 @@ fn carry_reset<T>(
 
 // Since the last report.
 /// By generator ([`Generator::index`]).
-static GENERATED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static GENERATED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 static GENERATED_PRESENTED: AtomicU64 = AtomicU64::new(0);
 static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 static STATUS: AtomicU64 = AtomicU64::new(0);
@@ -729,7 +740,7 @@ static UNDELIVERED: AtomicU64 = AtomicU64::new(0);
 static PRESENTED: AtomicU64 = AtomicU64::new(0);
 static TITLE_FRAMES: AtomicU64 = AtomicU64::new(0);
 /// By generator.
-static FAILED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static FAILED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 static NO_INPUTS: AtomicU64 = AtomicU64::new(0);
 static NO_CAMERA: AtomicU64 = AtomicU64::new(0);
 static STEPPED_ASIDE: AtomicU64 = AtomicU64::new(0);
@@ -1550,11 +1561,11 @@ impl Presenting {
                 "{:?} reap: device removed, sent {}, observed {value}", self.owner, self.sent
             ));
         };
-        if self.owner == Generator::Dlss {
+        if matches!(self.owner, Generator::Dlss | Generator::Buska) {
             crate::framewarp::finish_private(&self.fence, done.0);
         }
         retire_completed(&mut self.retiring, done);
-        if self.owner == Generator::Dlss {
+        if matches!(self.owner, Generator::Dlss | Generator::Buska) {
             crate::framewarp::trim_disabled();
             if !crate::framewarp::active() {
                 self.warp_field = None;
@@ -2097,7 +2108,7 @@ pub(crate) fn present(
         }
         drop_finished(&mut fsr);
     }
-    if next != Some(Generator::Dlss) {
+    if next != Some(Generator::Dlss) && next != Some(Generator::Buska) {
         let mut dlss = time_hitch(HITCH_FG_LOCK, || held(&SL_SIDE));
         if let Some(side) = dlss.as_mut()
             && (!side.lists.is_empty() || !side.retiring.is_empty() || side.pictures.is_some()
@@ -2113,8 +2124,8 @@ pub(crate) fn present(
         clean_idle_inputs();
         return false;
     }
-    if target.0 == Generator::Dlss {
-        return streamline_frame(host, swap_chain, shown, over, size, window, format, plain, target.1);
+    if matches!(target.0, Generator::Dlss | Generator::Buska) {
+        return streamline_frame(host, swap_chain, shown, over, size, window, format, plain, target.1, target.0);
     }
     let mut presenting = time_hitch(HITCH_FG_LOCK, || held(&PRESENTING));
     tracing::trace!(?arrival, acquired = ?Instant::now(), "FSR title presenter lock");
@@ -2309,7 +2320,7 @@ pub(crate) fn present(
         RESERVED_EACH.store(0, Relaxed);
         failed.fetch_add(1, Relaxed);
         if let Some(why) = failure {
-            static SAID: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+            static SAID: [AtomicBool; 3] = [AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false)];
             if !SAID[generator.index()].swap(true, Relaxed) {
                 tracing::error!(
                     "{} frame generation: {why}; the frame is presented as it is (said once; counted)",
@@ -2534,9 +2545,10 @@ fn streamline_frame(
     format: DXGI_FORMAT,
     plain: bool,
     count: u32,
+    generator: Generator,
 ) -> bool {
     let _zone = larp_tracy::zone!("frame generation: Streamline's inputs");
-    if running() != Some(Generator::Dlss) {
+    if running() != Some(generator) {
         invalidate_inputs(true);
     }
     debug_assert_ne!(count, 0);
@@ -2547,11 +2559,12 @@ fn streamline_frame(
         pause_streamline();
         SL_EACH.store(count, Relaxed);
         GENERATED_EACH.store(count, Relaxed);
-        RUNNING.store(Generator::Dlss.index() as u32 + 1, Relaxed);
+        RUNNING.store(generator.index() as u32 + 1, Relaxed);
         tracing::info!(
             generated_each = count,
-            "DLSS frame generation: on, {count} generated to each frame of the title ({}x); Streamline presents \
+            "{} frame generation: on, {count} generated to each frame of the title ({}x); Streamline presents \
              and paces",
+            generator.name(),
             count + 1
         );
     }
@@ -2569,14 +2582,14 @@ fn streamline_frame(
         pause_streamline();
         *earlier = None;
         if SL_WAS_ON.swap(false, Relaxed) {
-            tracing::info!(reason, "DLSS frame generation: paused for frame");
+            tracing::info!(reason, "{} frame generation: paused for frame", generator.name());
         }
-        crate::streamline::dlssg(None, count, retain_when_off(Some(Generator::Dlss)));
+        crate::streamline::dlssg(None, count, retain_when_off(Some(generator)));
         false
     };
     let failed = |earlier: &mut Option<SlHistory>, reason| {
         RESERVED_EACH.store(0, Relaxed);
-        off(earlier, &FAILED[Generator::Dlss.index()], reason)
+        off(earlier, &FAILED[generator.index()], reason)
     };
     if plain {
         return off(&mut earlier, &STEPPED_ASIDE, "plain");
@@ -2648,7 +2661,7 @@ fn streamline_frame(
         return failed(&mut earlier, "set_constants");
     }
     if side.is_none() {
-        *side = Presenting::new(Generator::Dlss, host, swap_chain, (window, format));
+        *side = Presenting::new(generator, host, swap_chain, (window, format));
     }
     let Some(p) = side.as_mut() else { return failed(&mut earlier, "presenting_new") };
     // The HUD-less colour, at the back buffer's size: the title's picture
@@ -2845,7 +2858,7 @@ fn streamline_frame(
     let continuous = continuous && focused && !changed && active_count == count;
     *earlier = Some(SlHistory { view, formats, at, usual });
     RESETS.fetch_add(u64::from(reset), Relaxed);
-    GENERATED[Generator::Dlss.index()].fetch_add(u64::from(active_count), Relaxed);
+    GENERATED[generator.index()].fetch_add(u64::from(active_count), Relaxed);
     // How DLSS-G stands (as of the last present), each frame: a change of
     // status is said at once, the rest every ten seconds or so. As Darner
     // does: on, asked for 2 or more, yet showing one frame a present for
@@ -2897,7 +2910,8 @@ fn streamline_frame(
                 presented_each = presented,
                 most_generated = most,
                 hudless = has_hudless,
-                "DLSS frame generation: running"
+                "{} frame generation: running",
+                generator.name()
             );
         }
         (status, presented)

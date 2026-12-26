@@ -1091,6 +1091,7 @@ export default {
   "Dynamic follows the game (police lights flash red and blue, as on PS5).": "Dynamique suit le jeu (les gyrophares de police clignotent en rouge et bleu, comme sur PS5).",
   "Elapsed": "Écoulé",
   "BUSKA": "BUSKA",
+  "Buska": "BUSKA",
   "Vice": "Vice",
   "Midnight plum & sunset pink": "Prune sombre et rose du couchant",
   "Ocean": "Océan",

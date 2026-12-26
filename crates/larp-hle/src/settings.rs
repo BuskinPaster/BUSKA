@@ -356,14 +356,15 @@ fn parse_upscaler_scale_env(s: &Setting, text: &str) -> Option<f64> {
 /// The upscaler's or frame generator's value `text` names: one of the
 /// option's own values, by its text, or its number; off also leaves the
 /// title's upscaler unhooked (`larp_gpu::dlss::wanted`). Both number XeSS 3
-/// (the generator's `ask_generator`: 1 DLSS, 2 FSR, 3 XeSS); only the
-/// upscaler has 0.
+/// (the generator's `ask_generator`: 1 DLSS, 2 FSR, 3 XeSS, 4 BUSKA); only
+/// the upscaler has 0, only the generator has 4.
 fn parse_vendor_choice_env(s: &Setting, text: &str) -> Option<f64> {
     match text.trim() {
         "0" if s.target == Target::Upscaler => Some(0.0),
         "1" => Some(1.0),
         "2" => Some(2.0),
         "3" => Some(3.0),
+        "4" if s.target == Target::FrameGenerator => Some(4.0),
         t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
     }
 }
@@ -2552,7 +2553,12 @@ mod tests {
                 let number = format!("{}", c.value as u32);
                 assert_eq!(parse_vendor_choice_env(def, &number), Some(c.value), "{} {number}", def.key);
             }
-            assert_eq!(parse_vendor_choice_env(def, "4"), None, "{}", def.key);
+            assert_eq!(
+                parse_vendor_choice_env(def, "4"),
+                if target == Target::FrameGenerator { Some(4.0) } else { None },
+                "{}",
+                def.key
+            );
         }
         let generator = SETTINGS.iter().find(|d| d.target == Target::FrameGenerator).unwrap();
         assert_eq!(parse_vendor_choice_env(generator, "0"), None);

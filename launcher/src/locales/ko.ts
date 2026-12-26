@@ -1060,6 +1060,7 @@ export default {
   "Dynamic follows the game (police lights flash red and blue, as on PS5).": "동적 모드는 게임 상황에 연동됩니다 (PS5처럼 경찰 추격 시 빨강/파랑 점멸).",
   "Elapsed": "경과 시간",
   "BUSKA": "BUSKA",
+  "Buska": "BUSKA",
   "Vice": "바이스",
   "Midnight plum & sunset pink": "짙은 자주색과 노을빛 분홍색",
   "Ocean": "오션",

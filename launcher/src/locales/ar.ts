@@ -1030,6 +1030,7 @@ export default {
   "Dynamic changes color with the game.": "يتغيّر اللون مع أحداث اللعبة في الوضع الديناميكي.",
   "Elapsed": "الوقت المنقضي",
   "BUSKA": "BUSKA",
+  "Buska": "BUSKA",
   "Vice": "فايس",
   "Midnight plum & sunset pink": "بنفسجي داكن ووردي الغروب",
   "Ocean": "المحيط",

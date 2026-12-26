@@ -1030,6 +1030,7 @@ export default {
   "Dynamic changes color with the game.": "Dinamik modda renk oyuna göre değişir.",
   "Elapsed": "Geçen süre",
   "BUSKA": "BUSKA",
+  "Buska": "BUSKA",
   "Vice": "Vice",
   "Midnight plum & sunset pink": "Koyu mürdüm ve gün batımı pembesi",
   "Ocean": "Okyanus",

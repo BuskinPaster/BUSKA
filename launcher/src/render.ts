@@ -335,7 +335,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     }
     if (!isNvidiaGpu()) return { disabled: true, offHint: t(friendlyDescriptions.frame_warp) }
     if (up === 'off') return { disabled: true, offHint: t('Choose DLSS, FSR or XeSS to adjust this.') }
-    const dlssGen = gen === 'dlss' || gen === 'default' // Auto selects DLSS on NVIDIA.
+    const dlssGen = gen === 'dlss' || gen === 'buska' || gen === 'default' // Auto selects DLSS on NVIDIA.
     if (!fgOff && !dlssGen) {
       return { disabled: true, offHint: t('Frame Warp with Frame Generation requires DLSS Frame Generation.') }
     }

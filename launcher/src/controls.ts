@@ -976,6 +976,7 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'dlss', label: 'DLSS' },
     { value: 'fsr', label: 'FSR' },
     { value: 'xess', label: 'XeSS' },
+    { value: 'buska', label: 'BUSKA' },
   ],
   reflex: [
     { value: 'default', label: 'Auto' },
