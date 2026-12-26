@@ -434,10 +434,10 @@ options! {
             .when(|v| v("upscaler") > 0.0),
         "upscaler_sharpening" => row("Sharpness",
             "Raise it for crisper detail. Too high adds bright halos around edges.")
-            .slider().when(|v| v("upscaler") > 0.0),
+            .slider(),
         "upscaler_sharpener" => row("Sharpening filter",
-            "RCAS and NIS work with DLSS and FSR. CAS needs DLSS.")
-            .when(|v| v("upscaler") > 0.0 && v("upscaler_sharpening") > 0.0),
+            "RCAS and NIS work with DLSS, FSR and XeSS. CAS works with DLSS and XeSS.")
+            .when(|v| v("upscaler_sharpening") > 0.0),
         "ray_reconstruction" => row("Ray Reconstruction",
             "Uses DLSS to clean up noise in ray-traced reflections and shadows. Uses more VRAM."),
         "raw_reflections" => row("Raw reflections",
@@ -1046,7 +1046,6 @@ mod tests {
         }
         for (key, parent, shown_when_on) in [
             ("upscaler_mode", "upscaler", true),
-            ("upscaler_sharpening", "upscaler", true),
             ("scaling_mode", "upscaler", false),
             ("frame_generator", "frame_generation", true),
             ("gamma", "hdr", false),
@@ -1085,7 +1084,7 @@ mod tests {
                     "upscaler_sharpening" => strength,
                     _ => panic!("unexpected dependency {key}"),
                 });
-                assert_eq!(shown, upscaler > 0.0 && strength > 0.0);
+                assert_eq!(shown, strength > 0.0, "upscaler {upscaler}");
             }
         }
     }

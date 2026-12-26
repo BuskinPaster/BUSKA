@@ -600,11 +600,11 @@ fn translation(container: &[u8], variant: Variant) -> Result<HostShader, String>
 }
 
 /// Whether each screen effect is kept, as the settings asked ([`ask_depth_of_field`],
-/// [`ask_vignette`], [`ask_dark_edges`], [`ask_heat_haze`]); kept unless asked otherwise.
-static KEEP_DEPTH_OF_FIELD: AtomicBool = AtomicBool::new(true);
-static KEEP_VIGNETTE: AtomicBool = AtomicBool::new(true);
-static KEEP_DARK_EDGES: AtomicBool = AtomicBool::new(true);
-static KEEP_HEAT_HAZE: AtomicBool = AtomicBool::new(true);
+/// [`ask_vignette`], [`ask_dark_edges`], [`ask_heat_haze`]); left out unless asked to keep.
+static KEEP_DEPTH_OF_FIELD: AtomicBool = AtomicBool::new(false);
+static KEEP_VIGNETTE: AtomicBool = AtomicBool::new(false);
+static KEEP_DARK_EDGES: AtomicBool = AtomicBool::new(false);
+static KEEP_HEAT_HAZE: AtomicBool = AtomicBool::new(false);
 
 /// The screen effects left out, as they were asked at the first translation ([`postfx_asked`]).
 static ASKED: OnceLock<Strips> = OnceLock::new();

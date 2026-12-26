@@ -27,7 +27,7 @@ pub(super) fn ru_words(key: &str, en_label: &'static str) -> Option<Words> {
         "upscaler" => ("Масштабирование", "Восстанавливает резкое изображение из меньшего числа пикселей. TAAU — собственный апскейлер игры. DLSS нужен GPU RTX."),
         "upscaler_mode" => ("Режим масштабирования", "Режимы ниже рендерят меньше пикселей ради большего FPS. Native — в полном разрешении."),
         "upscaler_sharpening" => ("Резкость", "Повышайте для чётких деталей. Слишком высокая добавит светлые ореолы у краёв."),
-        "upscaler_sharpener" => ("Фильтр резкости", "RCAS и NIS работают с DLSS и FSR. CAS нужен DLSS."),
+        "upscaler_sharpener" => ("Фильтр резкости", "RCAS и NIS работают с DLSS, FSR и XeSS. CAS работает с DLSS и XeSS."),
         "ray_reconstruction" => ("Ray Reconstruction", "Использует DLSS для очистки шума в трассированных отражениях и тенях. Требует больше VRAM."),
         "raw_reflections" => ("Raw-отражения", "Резче, полнее отражения, особенно на воде. Стоит немного FPS. Нужен DLSS с Ray Reconstruction; оба остаются вкл., пока работают raw-отражения. При сбое эффект останется до перезапуска."),
         "neural_rendering" => ("Neural Rendering", "Освещение DLSS 5 для GPU RTX. Нужны Windows и апскейлер. Расходует много GPU и VRAM. Сначала скачайте рантаймы на странице System лаунчера."),

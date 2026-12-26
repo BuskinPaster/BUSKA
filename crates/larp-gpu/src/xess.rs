@@ -654,13 +654,26 @@ pub(crate) fn dispatch(
     } else {
         std::ptr::null_mut()
     };
+    // Sharpen XeSS's picture like DLSS's: XeSS writes our scratch, the
+    // layer's pass then writes the title's output (zero-copy, as DLSS).
+    let hdr = ctx.flags & FFX_HDR != 0;
+    let sharpen = crate::sharpen::prepare_target(
+        output.as_raw(),
+        hdr,
+        crate::sharpen::strength(),
+        crate::sharpen::mode(),
+    );
+    let xess_output = sharpen.as_ref().map_or(output.as_raw(), |(src, _, _)| {
+        list.keep(src);
+        src.as_raw()
+    });
     let params = ExecuteParams {
         color: color.as_raw(),
         velocity: vectors.as_raw(),
         depth: depth.as_raw(),
         exposure_scale: exposure_texture,
         responsive_mask: std::ptr::null_mut(),
-        output: output.as_raw(),
+        output: xess_output,
         jitter,
         exposure: 1.0,
         reset_history: u32::from(reset),
@@ -683,6 +696,9 @@ pub(crate) fn dispatch(
         state.after_foreign(list);
         list.hold(Box::new(runtime.clone()));
     }).map_err(|code| once_failed("executing", code))?;
+    if let Some((src, strength, mode)) = &sharpen {
+        crate::sharpen::record_from(list, state, src, output.as_raw(), hdr, *strength, *mode);
+    }
     EVALUATED.fetch_add(1, Relaxed);
     Ok(recorded)
 }

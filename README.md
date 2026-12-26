@@ -247,7 +247,7 @@ Find these settings under **Settings → Graphics → Effects** in the launcher 
 - **Dark screen edges** (`dark_edges` / `LARP_DARK_EDGES=0`) darkens the borders. Turn it back on if you see blocky edges.
 - **Heat haze** (`heat_haze` / `LARP_HEAT_HAZE=0`) adds a shimmer above hot surfaces. Turning it off leaves the sky and atmosphere intact.
 
-The five effects below **Motion blur** are experimental and default to **On**.
+Motion blur and the five effects below it are experimental and default to **Off**.
 
 ## Performance
 

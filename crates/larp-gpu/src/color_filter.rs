@@ -22,6 +22,13 @@ pub fn reduction_percent() -> u8 {
     REDUCTION.load(Ordering::Relaxed)
 }
 
+/// Whether the title's own upscaler picture (TAAU) is sharpened here, at
+/// present: no external upscaler dispatches for the layer to hook, so the
+/// sharpening pass runs on the finished picture instead.
+fn taa_sharpen() -> bool {
+    crate::dlss::upscaler() == crate::dlss::OWN && crate::sharpen::strength() > 0.0
+}
+
 pub fn status() -> String {
     if reduction_percent() != 0 && UNAVAILABLE.load(Ordering::Relaxed) {
         "Colour filter unavailable for this picture.".into()
@@ -58,8 +65,9 @@ impl Filter {
         format: DXGI_FORMAT,
     ) -> Option<Arc<HostTexture>> {
         let percent = reduction_percent();
+        let sharpen = percent == 0 && taa_sharpen();
         if self.fence.is_none() {
-            if percent == 0 {
+            if percent == 0 && !sharpen {
                 return None;
             }
             // SAFETY: a fence for our own lists on the graphics queue.
@@ -79,7 +87,7 @@ impl Filter {
                 "colour filter: device removed while checking the submission fence"
             ));
         }
-        if percent == 0 {
+        if percent == 0 && !sharpen {
             if finished >= self.sent {
                 *self = Self::default();
             }
@@ -150,14 +158,21 @@ fn record(
     output: &mut Option<Arc<HostTexture>>,
     percent: u8,
 ) -> Option<Arc<HostTexture>> {
-    if output.is_none() {
-        let target = match nr::texture(
-            host,
-            size,
-            format,
-            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-            D3D12_RESOURCE_STATE_COMMON,
-        ) {
+    // Sharpening (percent 0) writes the target as a UAV; the colour pass
+    // only draws into it as a render target.
+    let flags = if percent == 0 {
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+    } else {
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+    };
+    let stale = output.as_ref().is_some_and(|kept| {
+        percent == 0
+            && (unsafe { kept.texture.GetDesc() }.Flags.0
+                & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0)
+                == 0
+    });
+    if output.is_none() || stale {
+        let target = match nr::texture(host, size, format, flags, D3D12_RESOURCE_STATE_COMMON) {
             Ok(target) => target,
             Err(error) => {
                 unavailable(error);
@@ -170,6 +185,9 @@ fn record(
         )));
     }
     let target = output.as_ref()?;
+    if percent == 0 {
+        return sharpen_record(work, scene, target);
+    }
     let list = &work.list;
     let (read, unread) = crate::barriers::bracket(scene, crate::barriers::ACCESS_SHADER_RESOURCE);
     let common = D3D12_RESOURCE_STATE_COMMON;
@@ -202,6 +220,61 @@ fn record(
         unavailable("scene draw could not be recorded");
         return None;
     }
+    work.hold(Box::new((
+        nr::Held(Some(scene.texture.clone())),
+        target.clone(),
+    )));
+    Some(target.clone())
+}
+
+/// Sharpening of the title's own upscaled picture at present: copy the scene
+/// into the sharpening pass's scratch, dispatch it into the target (UAV),
+/// and hand the target back as the picture. SDR math: the picture here is
+/// display-referred, after the title's tonemap. Any refusal leaves the
+/// original picture (the caller falls back to it).
+fn sharpen_record(
+    work: &HostList,
+    scene: &HostTexture,
+    target: &Arc<HostTexture>,
+) -> Option<Arc<HostTexture>> {
+    let (src, strength, mode) = crate::sharpen::prepare_target(
+        target.texture.as_raw(),
+        false,
+        crate::sharpen::strength(),
+        crate::sharpen::mode(),
+    )?;
+    use windows::core::Interface;
+    let (read, unread) = crate::barriers::bracket(scene, crate::barriers::ACCESS_COPY_SOURCE);
+    let list = &work.list;
+    let common = D3D12_RESOURCE_STATE_COMMON;
+    let copy_dest = D3D12_RESOURCE_STATE_COPY_DEST;
+    let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    if work.released() {
+        work.open();
+    } else {
+        work.reset();
+    }
+    work.note_gpu_work();
+    crate::barriers::record_textures(list, &read);
+    // SAFETY: our open list; the scene is bracketed into COPY_SOURCE; the
+    // scratch and target are ours and rest in COMMON/UAV between uses, as
+    // the sharpening pass's own dispatches leave them.
+    unsafe {
+        list.ResourceBarrier(&[transition(&src, common, copy_dest)]);
+        list.CopyResource(&src, &scene.texture);
+        list.ResourceBarrier(&[
+            transition(&src, copy_dest, uav),
+            transition(&target.texture, common, uav),
+        ]);
+    }
+    let mut state = crate::draw::State::default();
+    crate::sharpen::record_from(work, &mut state, &src, target.texture.as_raw(), false, strength, mode);
+    // SAFETY: the pass left the target in UAV; it rests in COMMON again.
+    unsafe {
+        list.ResourceBarrier(&[transition(&target.texture, uav, common)]);
+    }
+    crate::barriers::record_textures(list, &unread);
+    work.close();
     work.hold(Box::new((
         nr::Held(Some(scene.texture.clone())),
         target.clone(),

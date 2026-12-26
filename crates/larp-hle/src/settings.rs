@@ -77,6 +77,7 @@ fn layer_default(def: &Setting) -> Option<&'static str> {
     match def.key {
         "panel_position" => Some("top-left"),
         "overlay_opacity" => Some("80%"),
+        "motion_blur" => Some("off"),
         _ => def.target.layer_default(),
     }
 }
@@ -119,6 +120,11 @@ impl Opt {
             return Some(3.0);
         }
         let value = self.written();
+        // Motion blur stays off unless asked for: with nothing written the
+        // title's own (on) is not kept, the layer's default off is written.
+        if self.def.key == "motion_blur" && value.is_none() {
+            return Some(0.0);
+        }
         if protect && self.def.key == "taa" && value == Some(0.0) {
             static NOTE: std::sync::Once = std::sync::Once::new();
             NOTE.call_once(|| tracing::warn!(
@@ -517,7 +523,7 @@ fn ours(def: &Setting, value: Option<f64>) {
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value),
-        Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.2)),
+        Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.6)),
         Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::NeuralRendering => larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0)),
@@ -544,7 +550,8 @@ fn ours(def: &Setting, value: Option<f64>) {
         // Read once, at the first translation; the aim vignette by `apps/larp` through
         // [`screen_effect_kept`].
         Target::ScreenEffect(effect) => {
-            let kept = value.is_none_or(|v| v >= 0.5);
+            // Left out by default: kept only when a value asks for it.
+            let kept = value.is_some_and(|v| v >= 0.5);
             match effect {
                 ScreenEffect::DepthOfField => larp_gpu::shader_cache::ask_depth_of_field(kept),
                 ScreenEffect::Vignette => larp_gpu::shader_cache::ask_vignette(kept),
@@ -953,16 +960,16 @@ pub fn output_size() -> Option<(u32, u32)> {
 }
 
 /// Whether this run keeps one of the title's screen effects (the variable's value, else the
-/// file's at the start; kept at default and before the settings are loaded): for
+/// file's at the start; left out at default and before the settings are loaded): for
 /// `apps/larp`'s patch before the title runs.
 pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
     let guard = state();
-    let Some(s) = guard.as_ref() else { return true };
+    let Some(s) = guard.as_ref() else { return false };
     s.opts
         .iter()
         .find(|o| o.def.target == Target::ScreenEffect(effect))
         .and_then(Opt::written)
-        .is_none_or(|v| v >= 0.5)
+        .is_some_and(|v| v >= 0.5)
 }
 
 /// The title's settings manager is hooked: its apply always, its update's

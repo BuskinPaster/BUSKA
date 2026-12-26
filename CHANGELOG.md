@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.0 - No blur by default, pipeline waits rescued inline
+
+Version numbering restarts at 0.1.0 for BUSKA builds.
+
+- **Motion blur and the five screen effects are off by default** (depth of field, vignette, aim and speed vignette, dark screen edges, heat haze). Turn any of them back on in F10 → Effects or the launcher; screen effects apply after a restart, as before.
+- **Upscaler sharpening defaults to 0.6** (was 0.2) and now also runs on XeSS and, at present, on the title's own upscaler (TAAU). CAS works with DLSS and XeSS.
+- **Pipeline waits no longer expire while workers are parked:** a graphics pipeline still queued 250 ms after a draw asked for it is made by the waiting thread itself (`LARP_PIPELINE_INLINE_GRACE_MS` retunes, `0` disables), a deep requested backlog lets every spawned worker help (gated on memory headroom), and a worker no longer waits for disk-queue room while a title thread is waiting.
+- The launcher header no longer carries the vodka.build website button.
+
 ## 0.9.2 - Flat frame pacing, DualSense support, mod profiles and Vietnamese
 
 ⚠️ AMD Radeon support is experimental (RDNA 2 or newer). Even high-end GPUs may crash, show missing textures or fail to start. Start with FSR and frame generation off.

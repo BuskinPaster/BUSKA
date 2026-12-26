@@ -1197,8 +1197,6 @@ export default {
   "Interact / D-Pad Right": "Interagir / Direcional para a direita",
   "Interface size": "Tamanho da interface",
   "Invalid path": "Caminho inválido",
-  "Official website": "Site oficial",
-  "Open the official BUSKA website (vodka.build)": "Abrir o site oficial do BUSKA (vodka.build)",
   "Join Fluxer": "Entrar no Fluxer",
   "Join the BUSKA server on Fluxer": "Entrar no servidor do BUSKA no Fluxer",
   "Jump / Climb / Boat jump": "Pular / Escalar / Saltar de barco",

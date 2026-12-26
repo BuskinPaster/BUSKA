@@ -940,9 +940,15 @@ pub(crate) fn waits_for_room() {
     WAITS_FOR_ROOM.set(true);
 }
 
-/// How long this thread's blobs wait for room ([`waits_for_room`]).
+/// How long this thread's blobs wait for room ([`waits_for_room`]): none
+/// while a title thread waits on a pipeline, so a worker never spends its
+/// wait queued behind the writers instead of publishing the pipeline.
 fn room_patience() -> Duration {
-    if WAITS_FOR_ROOM.get() { ROOM_PATIENCE } else { Duration::ZERO }
+    if WAITS_FOR_ROOM.get() && !super::make::title_waiting() {
+        ROOM_PATIENCE
+    } else {
+        Duration::ZERO
+    }
 }
 
 /// What the writers' queue may hold: an eighth of the commit headroom

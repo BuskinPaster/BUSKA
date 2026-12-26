@@ -1355,12 +1355,44 @@ fn worker_wait_limit(p: &Pending, startup: bool) -> Option<Duration> {
     Some(Duration::from_secs(if p.lasting() { 10 } else { 4 }))
 }
 
+/// How long a draw waits for a worker to take its graphics pipeline before
+/// making it itself ([`wait_for_worker`]): still queued at the grace is
+/// proof no eligible worker is coming (the in-world caps park most of them),
+/// not proof of a slow compile. Compute pipelines are left to the workers
+/// even then. `LARP_PIPELINE_INLINE_GRACE_MS` retunes it; `0` disables it.
+fn inline_grace() -> Option<Duration> {
+    static GRACE: OnceLock<Option<Duration>> = OnceLock::new();
+    *GRACE.get_or_init(|| match std::env::var("LARP_PIPELINE_INLINE_GRACE_MS") {
+        Ok(v) => v.trim().parse::<u64>().ok().filter(|&ms| ms > 0).map(Duration::from_millis),
+        Err(_) => Some(Duration::from_millis(250)),
+    })
+}
+
+/// Whether a title thread is waiting on a pipeline (a draw's wait, or a
+/// worker wait): the blob writers' queue must not hold a worker up
+/// ([`super::blobs`]) while it does.
+pub(crate) fn title_waiting() -> bool {
+    IN_WAIT.load(Ordering::Relaxed) != 0 || DONE_WAITERS.load(Ordering::SeqCst) != 0
+}
+
 fn wait_for_worker(p: &Pending, frame: u64, started: Instant, limit: Option<Duration>) {
     let _waiter = DoneWaiter::enter();
     let (lock, done) = &DONE;
     let mut said = FIRST_WARNING;
     while p.made.get().is_none() {
         let elapsed = started.elapsed();
+        // Still queued after the grace: no eligible worker took it, so make
+        // it here instead of spending the rest of the wait limit (which
+        // drops the draw). Graphics only; claim is the queue-locked take a
+        // worker races for, so a taken (MAKING) pipeline is never duplicated.
+        if inline_grace().is_some_and(|grace| elapsed >= grace) && !p.computes() && claim(p) {
+            tracing::info!(
+                key = %p.key(), frame, ms = elapsed.as_millis() as u64,
+                "pipeline: still queued after grace, making inline"
+            );
+            make_here(p);
+            return;
+        }
         if elapsed >= Duration::from_secs(1) {
             drivercache::long_wait();
         }
@@ -1391,6 +1423,12 @@ fn wait_for_worker(p: &Pending, frame: u64, started: Instant, limit: Option<Dura
         let mut delay = Duration::from_secs(1);
         if let Some(max) = limit {
             delay = delay.min(max.saturating_sub(started.elapsed()));
+        }
+        if let Some(grace) = inline_grace() {
+            let now = started.elapsed();
+            if now < grace {
+                delay = delay.min(grace - now);
+            }
         }
         drop(done.wait_timeout(held, delay).unwrap_or_else(|e| e.into_inner()));
     }
@@ -3286,8 +3324,19 @@ fn start(p: &Arc<Pending>, priority: u8) {
         for work in Work::wake_targets(priority) {
             work.signal().notify_one();
         }
+        // A deep requested backlog lets parked workers take work too
+        // (`REQUESTED_BACKLOG_ANY` in `next`); wake one to re-decide.
+        if priority == REQUESTED && queue.requested.len() >= REQUESTED_BACKLOG_ANY {
+            Work::Parked.signal().notify_one();
+        }
     }
 }
+
+/// Requested pipelines at which every spawned worker may take work during
+/// gameplay (`next`): the in-world caps park most workers, so a backlog
+/// this deep means the caps, not the compiles, are the wait. Still gated
+/// on memory headroom, so the RAM rationale for the caps is preserved.
+const REQUESTED_BACKLOG_ANY: usize = 16;
 
 /// How many pipeline workers may run concurrently during active gameplay
 /// (`!bulk_building()`): `(logical / 6).clamp(1, 3)` (MiniXS #501, 2 on 6C/12T),
@@ -3431,7 +3480,14 @@ fn next<'a>(
                 .unwrap_or_else(|e| e.into_inner()).0;
             continue;
         }
-        let work = Work::for_worker(worker, cap, req_cap, bulk);
+        let mut work = Work::for_worker(worker, cap, req_cap, bulk);
+        if work != Work::Any
+            && !bulk
+            && queue.requested.len() >= REQUESTED_BACKLOG_ANY
+            && sample().is_none_or(|(commit, phys, _)| commit.min(phys) >= (1 << 30))
+        {
+            work = Work::Any;
+        }
         // At phase creation HOLD may have cleared. Only workers eligible
         // to pop a preload can wait here or consume a compute notification.
         if matches!(work, Work::Any) && crate::drivercache::pressure_check_pending()

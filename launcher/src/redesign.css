@@ -192,9 +192,6 @@
   text-transform: uppercase;
   font: italic 800 12px/1.1 var(--font-sans);
 }
-.top .rail-link.website strong {
-  text-transform: none;
-}
 .top .rail-link-text small {
   font: 600 11px/1.1 var(--font-sans);
 }
