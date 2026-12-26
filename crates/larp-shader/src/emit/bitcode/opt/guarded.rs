@@ -7,8 +7,8 @@
 //! - Statically wave-uniform predicates (`CondBr(cond, ...)`), merging via
 //!   direct `Phi([(taken, arm), (bypass, pre)])`.
 //! - Spatially coherent per-lane predicates (`LARP_WAVE_FAST_SKIP`, default on
-//!   for compute; `LARP_PIXEL_WAVE_SKIP=1` opt-in for derivative-free pixel
-//!   regions): emits `dx.op.waveAnyTrue(113, pred)` so an entire Wave32 skips
+//!   for compute; `LARP_PIXEL_WAVE_SKIP`, default on, for derivative-free
+//!   pixel regions): emits `dx.op.waveAnyTrue(113, pred)` so an entire Wave32 skips
 //!   heavy texture/buffer/ALU evaluation when no active lane needs it, while
 //!   preserving exact per-lane `Select(cond, t, f)` inside `arm` when mixed
 //!   lanes are active.
@@ -80,14 +80,15 @@ pub(crate) fn loop_lighting_gates_enabled() -> bool {
     *ON.get_or_init(|| crate::emit::lower::env_switch_on("LARP_LOOP_LIGHTING_GATES"))
 }
 
+/// On by default (`LARP_PIXEL_WAVE_SKIP=0` opts out): pixel stages may
+/// enter the uniform gating below. Dynamic wave skipping stays excluded
+/// for pixel stages either way ([`Module::guard_material_work`]).
 pub(crate) fn pixel_wave_skip_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_PIXEL_WAVE_SKIP")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
+        std::env::var("LARP_PIXEL_WAVE_SKIP").ok().as_deref().map(str::trim).is_none_or(|v| {
+            !["0", "off", "false", "no"].iter().any(|off| v.eq_ignore_ascii_case(off))
+        })
     })
 }
 
