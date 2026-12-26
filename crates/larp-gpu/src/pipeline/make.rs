@@ -4360,7 +4360,12 @@ fn say_drained() {
     use super::blobs::{LOADED, MADE};
     let peak = PEAK.swap(0, Ordering::Relaxed);
     if peak >= 10 {
-        super::shed_dxil();
+        // Mid-gameplay drains no longer shed DXIL every burst (each shed
+        // probe-reads every shader, and reloads re-read again): only under
+        // RAM pressure. Startup fences still shed unconditionally.
+        if crate::heaps::low_ram() {
+            super::shed_dxil();
+        }
         tracing::debug!(
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),

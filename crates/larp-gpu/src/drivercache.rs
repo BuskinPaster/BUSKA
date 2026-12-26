@@ -7,7 +7,7 @@ use windows_sys::Win32::System::Memory::WIN32_MEMORY_REGION_INFORMATION;
 
 /// Scheduled looks, independent of uncached pipeline notifications.
 const LOOKS: u32 = 5;
-const PIECE: usize = 64 << 20;
+const PIECE: usize = 256 << 20;
 const PAGE: usize = 4096;
 const LARGE_VIEW: usize = 1 << 30;
 
@@ -795,7 +795,7 @@ pub(crate) fn warm_at_startup(warm_clamp: impl FnOnce() -> bool + Send + 'static
         crate::host::available_physical_ram,
         || compile_probe().is_ok(),
         warm_clamp,
-        |view| take_out(view, || {}),
+        |view| take_out(view, || true),
     ) {
         crate::pipeline::memory_freed();
     }
@@ -935,13 +935,22 @@ fn run(schedule: Schedule, mut adaptive: bool) {
     // Returns whether it trimmed anything.
     let inspect = |look: Option<u32>, early: bool| {
         let pass = Pass::begin(bulk_building());
-        let take_out = |view: &CacheView| take_out(view, || pass.follow(bulk_building()));
         let t0 = Instant::now();
         let Some(mut state) = lock_for_trim() else {
             tracing::debug!(look, "driver shader cache: skipping trim while startup probe is active");
             return false;
         };
         let critical = take_critical(&CRITICAL, look, ram_low);
+        let take_out = |view: &CacheView| {
+            take_out(view, || {
+                pass.follow(bulk_building());
+                // Stop mid-view while a title thread waits on a pipeline:
+                // the pass must not compete with the very compiles it
+                // faults pages for. A critical pass, whose point is
+                // returning RAM, still goes to the end of each view.
+                critical || !crate::pipeline::title_waiting()
+            })
+        };
         // Re-trimming every earlier view re-maps gigabytes of DXCache
         // file while pipeline creations are running; under RAM pressure
         // that page traffic stalls the creations it meant to feed
@@ -949,7 +958,10 @@ fn run(schedule: Schedule, mut adaptive: bool) {
         // opening). Fresh views still trim below; earlier views wait
         // for an idle pass (the next long wait asks again). Critical
         // passes (RAM low) still trim: returning RAM is their point.
-        let retrim = (take_retrim(look) || critical) && (critical || !bulk_building());
+        // The same deferral holds while a title thread waits on a
+        // pipeline in the world, not only during bulk builds.
+        let retrim = (take_retrim(look) || critical)
+            && (critical || (!bulk_building() && !crate::pipeline::title_waiting()));
         let done = &mut state.done;
         let views = find();
         done.retain(|view| views.contains(view));
@@ -1344,8 +1356,10 @@ fn resident(base: usize, len: usize) -> u64 {
 
 /// Takes `[base, base + len)` out of the working set, [`PIECE`] bytes at a
 /// time with 2 ms between, each piece only while the range is still that
-/// view. Returns the pieces skipped (must be 0). `piece` runs before each.
-fn take_out(view: &CacheView, piece: impl Fn()) -> u64 {
+/// view. Returns the pieces skipped (must be 0 for a finished view).
+/// `piece` runs before each piece and returns whether to go on: false
+/// stops mid-view (the rest counts as skipped, so the view is not done).
+fn take_out(view: &CacheView, piece: impl Fn() -> bool) -> u64 {
     use windows_sys::Win32::System::Memory::VirtualUnlock;
     let mut at = view.base;
     let Some(end) = view.base.checked_add(view.len) else {
@@ -1353,7 +1367,10 @@ fn take_out(view: &CacheView, piece: impl Fn()) -> u64 {
     };
     let mut skipped = 0;
     while at < end {
-        piece();
+        if !piece() {
+            skipped += (end - at).div_ceil(PIECE) as u64;
+            break;
+        }
         let n = PIECE.min(end - at);
         if !still_view(view, at, at + n - 1)
             || mapped_path(at).as_deref() != Some(view.path.as_str())
@@ -2094,7 +2111,7 @@ mod tests {
         fake.RegionSize = len;
         fake.Anonymous.Flags = 1;
         assert_eq!(allocation_span(base, &fake), Some((end, false)));
-        assert_eq!(len / PIECE, 256);
+        assert_eq!(len / PIECE, 64);
         for at in (base..end).step_by(PIECE) {
             assert!(covers_piece(&view, at, at + PIECE - 1, &info));
         }
@@ -2128,7 +2145,7 @@ mod tests {
             len: PIECE + PAGE,
             path: String::new(),
         };
-        assert_eq!(take_out(&view, || {}), 2);
+        assert_eq!(take_out(&view, || true), 2);
     }
 
     #[test]

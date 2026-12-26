@@ -182,7 +182,8 @@ fn reload_dxil(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
 }
 /// Drops translated DXIL bytecodes from non-replaced shaders once warmup has
 /// finished, keeping `Shader::container` and binding metadata resident. Late
-/// pipelines reload DXIL on demand via `Shader::dxil_bytes` without re-pinning.
+/// pipelines reload DXIL on demand via `Shader::dxil_bytes`, which re-pins
+/// it, so a shader reused across pipelines reads the disk entry once.
 /// Only sheds a slot when the disk entry contains the held bytes.
 pub(crate) fn shed_dxil() {
     if !shed_dxil_enabled() {
@@ -1718,7 +1719,7 @@ impl Shader {
         })
     }
 
-    /// Host DXIL for pipeline creation: held buffer, or reloaded from the shader cache once shed (without re-pinning). `fallback` mirrors `host::translation`'s unreplaced fallback selection.
+    /// Host DXIL for pipeline creation: held buffer, or reloaded from the shader cache once shed (and re-pinned). `fallback` mirrors `host::translation`'s unreplaced fallback selection.
     pub(crate) fn dxil_bytes(&self, quad: bool, fallback: bool) -> Option<Arc<[u8]>> {
         self.dxil_bytes_with(quad, fallback, &reload_dxil)
     }
@@ -1739,7 +1740,16 @@ impl Shader {
         if t.replaced || self.container.is_empty() {
             return None;
         }
-        reload(&self.container, quad)
+        let bytes = reload(&self.container, quad)?;
+        // Re-pin what was just read: the next pipeline for this shader
+        // would otherwise pay the disk read and hashes again.
+        let mut held = t.dxil.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_none() {
+            KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            KEPT[3].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            *held = Some(Arc::clone(&bytes));
+        }
+        Some(bytes)
     }
     /// Sheds held DXIL when safely reloadable; returns bytes freed. Never sheds `container`.
     pub(crate) fn shed_dxil_if_safe(&self, quad: bool) -> Option<u64> {
@@ -2926,6 +2936,7 @@ pub(crate) fn bulk_building() -> bool {
 
 pub(crate) use make::{
     avail_memory_headroom, drawn_preload_floor, memory_freed, recovering_preloads, resample_drawn_preloads,
+    title_waiting,
 };
 pub use make::with_render_phase_preloads;
 
@@ -3243,7 +3254,8 @@ mod shed_tests {
         assert_eq!(s.container, b"fake-container-normal".to_vec(), "container must never be shed");
         assert!(s.translated().unwrap().dxil.lock().unwrap().is_none());
         assert_eq!(s.dxil_bytes_with(false, false, &reload).as_deref(), Some(&[1u8, 2, 3, 4][..]));
-        assert!(s.translated().unwrap().dxil.lock().unwrap().is_none(), "reload must not re-pin");
+        assert!(s.translated().unwrap().dxil.lock().unwrap().is_some(), "reload re-pins");
+        rebalance(s.translated().unwrap());
         let q = shader("pixel", b"fake-container-quad", None, Some(translated(vec![5, 6, 7], false)));
         let reload_q = |_: &[u8], quad: bool| {
             assert!(quad);
@@ -3256,7 +3268,8 @@ mod shed_tests {
         assert_eq!(q.shed_dxil_if_safe_with(true, true, &probe_q), Some(3));
         assert_eq!(q.container, b"fake-container-quad".to_vec(), "container must never be shed");
         assert_eq!(q.dxil_bytes_with(true, false, &reload_q).as_deref(), Some(&[5u8, 6, 7][..]));
-        assert!(q.quad_translated().unwrap().dxil.lock().unwrap().is_none(), "reload must not re-pin");
+        assert!(q.quad_translated().unwrap().dxil.lock().unwrap().is_some(), "reload re-pins");
+        rebalance(q.quad_translated().unwrap());
     }
     #[test]
     fn shed_dxil_opt_out_replaced_and_unpersisted_are_not_shed() {
