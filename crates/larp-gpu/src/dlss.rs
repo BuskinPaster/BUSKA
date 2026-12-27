@@ -2693,7 +2693,6 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
                 list,
                 title_list,
                 &crate::dlssfg::Dispatched {
-                    color,
                     depth,
                     vectors,
                     render,
@@ -3104,7 +3103,6 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
                 list,
                 title_list,
                 &crate::dlssfg::Dispatched {
-                    color: title_color,
                     depth: title_depth,
                     vectors: title_vectors,
                     render,

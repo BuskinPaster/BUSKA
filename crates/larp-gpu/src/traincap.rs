@@ -1,26 +1,26 @@
 //! Training-data capture for the BUSKA interpolation model (`ml/`).
 //!
-//! Off unless `LARP_TRAINCAP_DIR` is set. While on, every upscaler
-//! dispatch (see `dlssfg::dispatched`) may record one frame's colour,
-//! depth and motion vectors into a ring of capture-owned textures, in
-//! bursts: `LARP_TRAINCAP_EVERY` presents between bursts (default 900),
-//! `LARP_TRAINCAP_BURST` consecutive frames per burst (default 10),
-//! `LARP_TRAINCAP_MAX` written frames in total (default unlimited).
-//! A worker thread reads aged slots back to
-//! `<dir>/frame_%06d/{color,depth,mv}.bin` plus `meta.json` (sizes,
-//! DXGI formats, footprints and the dispatch's jitter/scale/flags).
+//! Off unless `LARP_TRAINCAP_DIR` is set. While on, the present hook
+//! (`dlssfg::present`) hands each frame's shown picture plus the dispatch
+//! copies of its depth/motion vectors to [`on_present`], which records
+//! them into a ring of capture-owned textures on its own list (submitted
+//! over the picture like the colour filter's sends, never on title
+//! lists), in bursts: `LARP_TRAINCAP_EVERY` presents between bursts
+//! (default 900), `LARP_TRAINCAP_BURST` consecutive frames per burst
+//! (default 10), `LARP_TRAINCAP_MAX` written frames total (default
+//! unlimited). A worker waits each slot's fence, then reads it back to
+//! `<dir>/frame_%06d/{color,depth,mv}.bin` plus `meta.json`.
 //! `ml/build_dataset.py` turns those into training samples.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed}};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-use crate::dlssfg::Dispatched;
-use crate::host::{HostList, transition};
+use crate::host::{Host, HostList, transition};
 use crate::resource::HostTexture;
 
 struct Config {
@@ -51,21 +51,22 @@ pub(crate) fn enabled() -> bool {
     config().is_some()
 }
 
-/// Upscaler dispatches since capture started (one per presented frame,
-/// roughly): burst timing and the worker's ageing both read it.
+/// Presents since capture started: burst timing and the worker's ageing.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
+/// Signals handed to our fence, one per recorded capture list.
+static SENT: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
-struct Meta {
-    jitter: [f32; 2],
-    vectors_scale: [f32; 2],
-    render: [u32; 2],
-    upscale: [u32; 2],
-    depth_inverted: bool,
-    vectors_jittered: bool,
-    vectors_at_output: bool,
-    reset: bool,
+pub(crate) struct Meta {
+    pub jitter: [f32; 2],
+    pub vectors_scale: [f32; 2],
+    pub render: [u32; 2],
+    pub upscale: [u32; 2],
+    pub depth_inverted: bool,
+    pub vectors_jittered: bool,
+    pub vectors_at_output: bool,
+    pub reset: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -82,18 +83,29 @@ struct Slot {
     depth: Option<ID3D12Resource>,
     mv: Option<ID3D12Resource>,
     meta: Option<Meta>,
+    fence: Option<ID3D12Fence>,
+    value: u64,
+}
+
+// Capture lists live here, on the presenter thread that submits them:
+// a list is dropped only once its fence value has passed (checked at
+// the next capture), so its allocator outlives the GPU work.
+thread_local! {
+    static CAPTURE_LISTS: std::cell::RefCell<Vec<(u64, HostList)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 static SLOTS: Mutex<Vec<Slot>> = Mutex::new(Vec::new());
 const POOL: usize = 16;
-/// A slot's copies ride title lists; the worker reads a slot back only
-/// once this many later dispatches have gone by, when those lists have
-/// certainly run.
-const AGE: u64 = 30;
+static FENCE: OnceLock<Option<ID3D12Fence>> = OnceLock::new();
+
+fn fence(device: &ID3D12Device) -> Option<&'static ID3D12Fence> {
+    FENCE
+        .get_or_init(|| unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).ok() })
+        .as_ref()
+}
 
 fn capture_desc(src: &ID3D12Resource) -> D3D12_RESOURCE_DESC {
     let mut desc = unsafe { src.GetDesc() };
-    desc.MipLevels = 1;
     desc.Flags = D3D12_RESOURCE_FLAG_NONE;
     desc
 }
@@ -106,7 +118,7 @@ fn slot_texture(
     let desc = capture_desc(src);
     if let Some(t) = held {
         let d = unsafe { t.GetDesc() };
-        if (d.Width, d.Height, d.Format) == (desc.Width, desc.Height, desc.Format) {
+        if (d.Width, d.Height, d.Format, d.MipLevels) == (desc.Width, desc.Height, desc.Format, desc.MipLevels) {
             return Some(t.clone());
         }
     }
@@ -130,11 +142,16 @@ fn slot_texture(
     Some(tex)
 }
 
-/// Called from `dlssfg::dispatched` with the frame's depth/vectors still
-/// bracketed into copy-source: records this frame's copies into a free
-/// slot when it falls in a burst.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn on_dispatch(list: &HostList, d: &Dispatched, color: &std::sync::Arc<HostTexture>, depth: &std::sync::Arc<HostTexture>, vectors: &std::sync::Arc<HostTexture>) {
+/// Records one frame into a free slot on a list of ours, submitted over
+/// the picture. `depth`/`vectors` are the dispatch copies resting in
+/// `INPUT_REST` (non-pixel shader resource; see `dlssfg`).
+pub(crate) fn on_present(
+    host: &Host,
+    shown: &HostTexture,
+    depth: &ID3D12Resource,
+    vectors: &ID3D12Resource,
+    meta: Meta,
+) {
     let Some(cfg) = config() else { return };
     let seq = FRAMES.fetch_add(1, Relaxed) + 1;
     if cfg.max != 0 && WRITTEN.load(Relaxed) >= cfg.max {
@@ -143,73 +160,89 @@ pub(crate) fn on_dispatch(list: &HostList, d: &Dispatched, color: &std::sync::Ar
     if (seq - 1) % cfg.every >= cfg.burst {
         return;
     }
-    let Some(host) = crate::host::host() else { return };
-    let device = &host.device;
-    let (slot_color, slot_depth, slot_mv) = {
-        let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-        if slots.is_empty() {
-            slots.resize_with(POOL, || Slot {
-                state: SlotState::Free,
-                seq: 0,
-                color: None,
-                depth: None,
-                mv: None,
-                meta: None,
-            });
-        }
-        let Some(slot) = slots.iter_mut().find(|s| s.state == SlotState::Free) else { return };
-        let (Some(c), Some(dep), Some(mv)) = (
-            slot_texture(device, &mut slot.color, &color.texture),
-            slot_texture(device, &mut slot.depth, &depth.texture),
-            slot_texture(device, &mut slot.mv, &vectors.texture),
-        ) else {
-            return;
-        };
-        slot.state = SlotState::Recording;
-        slot.seq = seq;
-        slot.meta = Some(Meta {
-            jitter: d.jitter,
-            vectors_scale: d.vectors_scale,
-            render: d.render,
-            upscale: d.upscale,
-            depth_inverted: d.depth_inverted,
-            vectors_jittered: d.vectors_jittered,
-            vectors_at_output: d.vectors_at_output,
-            reset: d.reset,
+    let Some(fence) = fence(&host.device) else { return };
+    let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    if slots.is_empty() {
+        slots.resize_with(POOL, || Slot {
+            state: SlotState::Free,
+            seq: 0,
+            color: None,
+            depth: None,
+            mv: None,
+            meta: None,
+            fence: None,
+            value: 0,
         });
-        (c, dep, mv)
+    }
+    let Some(slot) = slots.iter_mut().find(|s| s.state == SlotState::Free) else { return };
+    let (Some(slot_color), Some(slot_depth), Some(slot_mv)) = (
+        slot_texture(&host.device, &mut slot.color, &shown.texture),
+        slot_texture(&host.device, &mut slot.depth, depth),
+        slot_texture(&host.device, &mut slot.mv, vectors),
+    ) else {
+        return;
     };
-    use crate::barriers::{ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE, around, holds, record_textures};
-    // Colour still needs its guide transitions (depth/vectors are already
-    // bracketed copy-source by the caller); slot textures rest in COPY_DEST.
-    let (mut read, mut restore) = (Vec::new(), Vec::new());
-    if color.rest().is_none() {
-        let result = crate::dlssfg::guide_transitions(color.shape(), |i| list.layout_of_now(color, i), |sub, layout| {
-            let [mut to, mut back] = around(&color.texture, sub, layout, ACCESS_COPY_SOURCE);
-            if holds(layout, ACCESS_SHADER_RESOURCE) {
-                to.access[0] = ACCESS_SHADER_RESOURCE;
-                back.access[1] = ACCESS_SHADER_RESOURCE;
-            }
-            read.push(to);
-            restore.push(back);
-        });
-        if result.is_none() {
-            return;
-        }
+    slot.state = SlotState::Recording;
+    slot.seq = seq;
+    slot.meta = Some(meta);
+    drop(slots);
+
+    let Ok(work) = host.new_closed_list_for(false) else {
+        release(seq);
+        return;
+    };
+    if work.released() {
+        work.open();
+    } else {
+        work.reset();
     }
-    list.uses(d.color, color, ACCESS_COPY_SOURCE);
-    list.flush_pending_barriers();
-    record_textures(&list.list, &read);
-    // SAFETY: sources copy-readable here (see `dispatched`), slots live and
-    // held below until their lists have run.
+    work.note_gpu_work();
+    let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+    let list = &work.list;
+    crate::barriers::record_textures(list, &read);
+    // SAFETY: an open list of ours; `shown` bracketed copy-source above;
+    // the dispatch copies rest in non-pixel-shader-resource, taken to
+    // copy-source and back here; slots rest in copy-dest.
     unsafe {
-        list.list.CopyResource(&slot_color, &color.texture);
-        list.list.CopyResource(&slot_depth, &depth.texture);
-        list.list.CopyResource(&slot_mv, &vectors.texture);
+        list.ResourceBarrier(&[
+            transition(depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            transition(vectors, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+        ]);
+        list.CopyResource(&slot_color, &shown.texture);
+        list.CopyResource(&slot_depth, depth);
+        list.CopyResource(&slot_mv, vectors);
+        list.ResourceBarrier(&[
+            transition(depth, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            transition(vectors, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+        ]);
     }
-    record_textures(&list.list, &restore);
-    list.hold(Box::new((slot_color, slot_depth, slot_mv)));
+    crate::barriers::record_textures(list, &unread);
+    work.close();
+    let value = SENT.fetch_add(1, Relaxed) + 1;
+    if host.run_own_over_picture(&work.list, fence, value).is_err() {
+        release(seq);
+        return;
+    }
+    // Drop capture lists whose fence has passed, then keep this one here
+    // until its own value passes at a later capture.
+    CAPTURE_LISTS.with(|lists| {
+        let done = unsafe { fence.GetCompletedValue() };
+        lists.borrow_mut().retain(|(v, _)| *v > done);
+        lists.borrow_mut().push((value, work));
+    });
+    let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = slots.iter_mut().find(|s| s.seq == seq && s.state == SlotState::Recording) {
+        slot.fence = Some(fence.clone());
+        slot.value = value;
+    }
     start_worker();
+}
+
+fn release(seq: u64) {
+    let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = slots.iter_mut().find(|s| s.seq == seq) {
+        slot.state = SlotState::Free;
+    }
 }
 
 static WORKER: OnceLock<()> = OnceLock::new();
@@ -229,13 +262,15 @@ struct Job {
     depth: ID3D12Resource,
     mv: ID3D12Resource,
     meta: Meta,
+    fence: ID3D12Fence,
+    value: u64,
 }
 
 fn worker_loop() {
     let Some(host) = crate::host::host() else { return };
     let device = host.device.clone();
     // SAFETY: plain queue/list/fence creation on the gameplay device.
-    let (queue, alloc, list, fence) = unsafe {
+    let (queue, alloc, list, own_fence) = unsafe {
         let Some(queue) = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             ..Default::default()
@@ -248,34 +283,50 @@ fn worker_loop() {
     let mut value = 0u64;
     loop {
         std::thread::sleep(Duration::from_millis(200));
-        let cur = FRAMES.load(Acquire);
         let jobs: Vec<Job> = {
             let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
             let mut jobs = Vec::new();
             for slot in slots.iter_mut() {
-                if slot.state == SlotState::Recording && cur >= slot.seq + AGE {
+                if slot.state == SlotState::Recording && slot.fence.is_some() {
+                    // Claimed only; the fence wait happens outside the lock.
                     slot.state = SlotState::Writing;
-                    if let (Some(c), Some(dep), Some(mv), Some(meta)) = (
+                    if let (Some(c), Some(dep), Some(mv), Some(meta), Some(fence)) = (
                         slot.color.clone(),
                         slot.depth.clone(),
                         slot.mv.clone(),
                         slot.meta.clone(),
+                        slot.fence.clone(),
                     ) {
-                        jobs.push(Job { seq: slot.seq, color: c, depth: dep, mv, meta });
+                        jobs.push(Job { seq: slot.seq, color: c, depth: dep, mv, meta, fence, value: slot.value });
                     } else {
                         slot.state = SlotState::Free;
-                    }
+                                    }
                 }
             }
             jobs
         };
         for job in jobs {
-            write_frame(&device, &queue, &alloc, &list, &fence, &mut value, &job);
+            write_frame(&device, &queue, &alloc, &list, &own_fence, &mut value, &job);
             let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(slot) = slots.iter_mut().find(|s| s.seq == job.seq && s.state == SlotState::Writing) {
                 slot.state = SlotState::Free;
-            }
+                    }
         }
+    }
+}
+
+fn wait_done(fence: &ID3D12Fence, value: u64) -> bool {
+    let t0 = std::time::Instant::now();
+    loop {
+        // SAFETY: a plain query (`u64::MAX` once removed counts as done).
+        let done = unsafe { fence.GetCompletedValue() };
+        if done >= value {
+            return true;
+        }
+        if t0.elapsed() > Duration::from_secs(30) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_micros(200));
     }
 }
 
@@ -301,6 +352,9 @@ fn read_one(
     // SAFETY: a fresh readback buffer we own; mapped for the copy-out.
     unsafe {
         buffer.Map(0, None, Some(&mut ptr)).ok()?;
+        if ptr.is_null() {
+            return None;
+        }
         std::ptr::copy_nonoverlapping((ptr as *const u8).add(offset), bytes.as_mut_ptr(), len);
         buffer.Unmap(0, None);
     }
@@ -316,6 +370,10 @@ fn write_frame(
     value: &mut u64,
     job: &Job,
 ) {
+    if !wait_done(&job.fence, job.value) {
+        tracing::warn!(seq = job.seq, "traincap: slot fence timed out; frame dropped, slot retired");
+        return;
+    }
     let Some(cfg) = config() else { return };
     let mut parts: Vec<Option<(Vec<u8>, u32, usize, usize)>> = Vec::new();
     // SAFETY: our list was closed by the previous batch (or just created open).
@@ -340,8 +398,8 @@ fn write_frame(
         *value += 1;
         let _ = queue.Signal(fence, *value);
     }
-    while unsafe { fence.GetCompletedValue() } < *value {
-        std::thread::sleep(Duration::from_micros(200));
+    if !wait_done(fence, *value) {
+        return;
     }
     let dir = cfg.dir.join(format!("frame_{:06}", job.seq));
     if std::fs::create_dir_all(&dir).is_err() {

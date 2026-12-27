@@ -633,8 +633,7 @@ fn available_fsr() -> Result<u32, Refusal> {
 /// What the layer's answer to the title's upscaler dispatch (DLSS's or
 /// FSR's) knows of the frame.
 pub(crate) struct Dispatched {
-    /// The title's colour, depth and motion vector textures.
-    pub color: This,
+    /// The title's depth and motion vector textures.
     pub depth: This,
     pub vectors: This,
     pub render: [u32; 2],
@@ -872,7 +871,7 @@ fn capture_epoch() -> Option<u64> {
 
 // CopyResource reads every mip, slice and plane. The submitted layout alone
 // can be stale at this dispatch, even when it covers the whole texture.
-pub(crate) fn guide_transitions(
+fn guide_transitions(
     [mips, slices, planes]: [u32; 3],
     mut layout_now: impl FnMut(u32) -> Option<u32>,
     mut transition: impl FnMut([u32; 6], u32),
@@ -939,12 +938,6 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
             transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
             transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
         ]);
-    }
-    if crate::traincap::enabled()
-        && let Some(color) = crate::resource::host_copy(d.color)
-    {
-        // Depth/vectors are still bracketed copy-source here.
-        crate::traincap::on_dispatch(list, d, &color, &depth, &vectors);
     }
     record_textures(&list.list, &restore);
     list.hold(Box::new(copies.clone()));
@@ -2122,6 +2115,45 @@ pub(crate) fn present(
     let arrival = Instant::now();
     crate::framewarp::finish_direct(host);
     *held(&SL_WARPED) = None;
+    if crate::traincap::enabled() {
+        // Peek (do not take) this frame's dispatch inputs: the branches
+        // below consume them as before. Capture copies shown + the depth/
+        // vectors copies on a list of its own, after the picture.
+        let peek = {
+            let g = held(&SUBMITTED);
+            g.as_ref().and_then(|o| o.as_ref()).map(|i| {
+                (
+                    i.copies.clone(),
+                    i.jitter,
+                    i.vectors_scale,
+                    i.render,
+                    i.vectors_size,
+                    i.depth_inverted,
+                    i.vectors_jittered,
+                    i.vectors_at_output,
+                    i.reset,
+                )
+            })
+        };
+        if let Some((copies, jitter, vectors_scale, render, upscale, depth_inverted, vectors_jittered, vectors_at_output, reset)) = peek {
+            crate::traincap::on_present(
+                host,
+                shown,
+                &copies.depth,
+                &copies.vectors,
+                crate::traincap::Meta {
+                    jitter,
+                    vectors_scale,
+                    render,
+                    upscale,
+                    depth_inverted,
+                    vectors_jittered,
+                    vectors_at_output,
+                    reset,
+                },
+            );
+        }
+    }
     if crate::xefg::presents() {
         return false;
     }
