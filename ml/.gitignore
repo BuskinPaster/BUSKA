@@ -1,0 +1,5 @@
+# Materialized samples are regenerable (gen_dataset.py); keep the folder,
+# not the bulk. The exported ONNX model is committed on purpose.
+data/**/*.npz
+artifacts/*.pt
+__pycache__/

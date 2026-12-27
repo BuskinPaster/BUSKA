@@ -267,6 +267,12 @@ pub fn default_generator() -> Generator {
 /// failures, ...).
 pub fn offered() -> Result<(Generator, u32), String> {
     let generator = chosen();
+    if generator == Generator::Buska
+        && offered_by(Generator::Buska).is_err()
+        && let Ok(most) = offered_by(Generator::Fsr)
+    {
+        return Ok((Generator::Fsr, most));
+    }
     offered_by(generator).map(|most| (generator, most)).map_err(|why| {
         if ASKED_GENERATOR.load(Relaxed) == 0 {
             let fsr = offered_by(Generator::Fsr).err().unwrap_or_default();
@@ -402,9 +408,27 @@ fn wanted() -> (Generator, u32) {
         return (Generator::Fsr, 0);
     }
     let generator = chosen();
+    if generator == Generator::Buska {
+        // BUSKA asks Streamline for the count itself (it steps down to what
+        // the card accepts and says so), instead of the layer clamping to
+        // its tracked most first; without Streamline it falls back to FSR.
+        return buska_wanted(asked(), can(Generator::Buska), offered_by(Generator::Fsr).ok());
+    }
     match OFFERED[generator.index()].get() {
         Some(Ok(most)) if can(generator) => (generator, asked().min(most_now(generator, *most))),
         _ => (generator, 0),
+    }
+}
+
+/// What BUSKA runs: itself at the asked count where Streamline can
+/// generate, else FSR at its most, else nothing.
+fn buska_wanted(asked: u32, buska_can: bool, fsr_most: Option<u32>) -> (Generator, u32) {
+    if buska_can {
+        (Generator::Buska, asked.min(MOST_GENERATED))
+    } else if let Some(most) = fsr_most {
+        (Generator::Fsr, asked.min(most))
+    } else {
+        (Generator::Buska, 0)
     }
 }
 
@@ -609,7 +633,8 @@ fn available_fsr() -> Result<u32, Refusal> {
 /// What the layer's answer to the title's upscaler dispatch (DLSS's or
 /// FSR's) knows of the frame.
 pub(crate) struct Dispatched {
-    /// The title's depth and motion vector textures.
+    /// The title's colour, depth and motion vector textures.
+    pub color: This,
     pub depth: This,
     pub vectors: This,
     pub render: [u32; 2],
@@ -829,7 +854,7 @@ fn input_copies(epoch: u64, depth: &ID3D12Resource, vectors: &ID3D12Resource) ->
 }
 
 fn wants_inputs() -> bool {
-    generated_each() != 0 || shared_inputs()
+    generated_each() != 0 || shared_inputs() || crate::traincap::enabled()
 }
 
 fn shared_inputs() -> bool {
@@ -847,7 +872,7 @@ fn capture_epoch() -> Option<u64> {
 
 // CopyResource reads every mip, slice and plane. The submitted layout alone
 // can be stale at this dispatch, even when it covers the whole texture.
-fn guide_transitions(
+pub(crate) fn guide_transitions(
     [mips, slices, planes]: [u32; 3],
     mut layout_now: impl FnMut(u32) -> Option<u32>,
     mut transition: impl FnMut([u32; 6], u32),
@@ -914,6 +939,12 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
             transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
             transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
         ]);
+    }
+    if crate::traincap::enabled()
+        && let Some(color) = crate::resource::host_copy(d.color)
+    {
+        // Depth/vectors are still bracketed copy-source here.
+        crate::traincap::on_dispatch(list, d, &color, &depth, &vectors);
     }
     record_textures(&list.list, &restore);
     list.hold(Box::new(copies.clone()));
