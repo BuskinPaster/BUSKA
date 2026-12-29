@@ -1268,6 +1268,7 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
             categories: base + p.categories,
         },
         larp_hle::modules::dstorage::destination_in_flight,
+        larp_hle::modules::dstorage::destinations_snapshot,
         budget,
     );
     for (name, f, hook) in replacements {

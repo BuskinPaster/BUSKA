@@ -446,7 +446,10 @@ static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
 
 /// The programs whose replacement in use picks structures from the view heap, by hash.
-static HEAP: std::sync::Mutex<Vec<ReplacementHash>> = std::sync::Mutex::new(Vec::new());
+/// Read on every PSO stage creation (possibly in parallel), written only by
+/// `apply`: a read lock confirms membership without serializing readers.
+static HEAP: std::sync::LazyLock<std::sync::RwLock<std::collections::HashSet<ReplacementHash>>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashSet::new()));
 
 /// What `<hash>.<stage>.interface` declares, one per line (`#` begins a comment):
 /// - `user <index> group-base`: user-data dword `index` is the number of the first thread
@@ -1432,6 +1435,9 @@ fn fnv1(bytes: &[u8]) -> u64 {
 /// declares must be declared at the same place; why not otherwise.
 fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     let mut with = host.clone();
+    // The caller (apply) unconditionally replaces the DXIL with the file's
+    // bytes: don't carry the translation's copy into the clone first.
+    with.dxil = Vec::new();
     for v in views {
         let root = RootType::Other(USER_RTAS + u32::from(v.k));
         if let Some(u) = host.user_data.iter().find(|u| u.root == root) {
@@ -1610,10 +1616,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     REPLACED.fetch_add(1, Relaxed);
     if file.heap {
         let hash = ReplacementHash::parse(hash).expect("file validated the replacement hash");
-        let mut heap = HEAP.lock().unwrap_or_else(|e| e.into_inner());
-        if !heap.contains(&hash) {
-            heap.push(hash);
-        }
+        HEAP.write().unwrap_or_else(|e| e.into_inner()).insert(hash);
     }
     tracing::info!(
         hash,
@@ -1778,7 +1781,8 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
 /// Whether the replacement in use for program `hash` picks structures from
 /// the view heap (its `.views` file's `heap` line).
 pub fn heap_structures(hash: &str) -> bool {
-    ReplacementHash::parse(hash).is_some_and(|hash| HEAP.lock().unwrap_or_else(|e| e.into_inner()).contains(&hash))
+    ReplacementHash::parse(hash)
+        .is_some_and(|hash| HEAP.read().unwrap_or_else(|e| e.into_inner()).contains(&hash))
 }
 
 /// Programs replaced, files refused and files for programs that do not

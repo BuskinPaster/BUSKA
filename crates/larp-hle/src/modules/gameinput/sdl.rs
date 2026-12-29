@@ -400,6 +400,9 @@ struct Pad {
     id: u32,
     gamepad: Gamepad,
     name: String,
+    /// `is_playstation_name(&name)`, computed once when the pad opens: the
+    /// name never changes for an open pad.
+    playstation: bool,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<(Motors, Instant)>,
@@ -475,6 +478,11 @@ struct Thread<'a> {
     refused: Vec<u32>,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
+    /// When the pad list was last reconciled (`plug`): enumeration allocates
+    /// an SDL array, so it runs at the idle period, not the tick period.
+    /// `read`/`rumble` keep the tick rate; a hotplug or unplug is seen at
+    /// most one idle period later, far below any consumer's poll period.
+    plugged_at: Option<Instant>,
 }
 
 fn period<T>(pads: &[Option<T>]) -> Duration {
@@ -498,6 +506,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         changes: [0; PADS],
         refused: Vec::new(),
         rumble_refused: false,
+        plugged_at: None,
     };
     // The first poll sees the pads there are.
     thread.tick();
@@ -516,7 +525,10 @@ impl Thread<'_> {
         pump();
         // SAFETY: SDL's call, on its thread.
         unsafe { (self.api.update_gamepads)() };
-        self.plug();
+        if self.plugged_at.is_none_or(|at| at.elapsed() >= IDLE_TICK) {
+            self.plug();
+            self.plugged_at = Some(Instant::now());
+        }
         self.read();
         self.rumble();
     }
@@ -568,6 +580,7 @@ impl Thread<'_> {
                 id,
                 gamepad,
                 name,
+                playstation: is_playstation,
                 raw,
                 rumble: None,
             });
@@ -598,7 +611,7 @@ impl Thread<'_> {
                     state: raw.state(),
                     down: raw.down(),
                     changes: self.changes[slot],
-                    is_playstation: is_playstation_name(&pad.name),
+                    is_playstation: pad.playstation,
                 });
             }
         }

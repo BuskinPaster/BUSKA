@@ -3004,11 +3004,13 @@ pub(super) mod tests {
             hash: hash.to_owned(),
             cull: false,
             container: Vec::new(),
+            programs: OnceLock::new(),
             builder_spilled: OnceLock::new(),
             compile_started: Default::default(),
             translated: OnceLock::new(),
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
+            unpromoted: [OnceLock::new(), OnceLock::new()],
         })
     }
 
@@ -3058,6 +3060,7 @@ pub(super) mod tests {
             threads: None,
             replaced: false,
             dxil: Default::default(),
+            dxil_digest: OnceLock::new(),
             plan: OnceLock::new(),
         };
         let plan = translated.plan();

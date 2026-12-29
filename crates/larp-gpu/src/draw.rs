@@ -1246,10 +1246,22 @@ unsafe impl Send for RectIndirectCache {}
 /// rests on, beside the title's own set calls (which empty the note): the
 /// list and its refreshes ([`HostList::refresh_key`]: another host list has
 /// nothing set, and after the list's refreshes were emptied each copy is
-/// asked again), the count of changes and the frame the host copies were
-/// found at (as [`Memo`] keeps its answers), and the pipeline's vertex slots
-/// (0 for the index buffer).
-type InputKey = ((u64, u64), u64, u64, u32);
+/// asked again), the frame the host copies were found at (as [`Memo`] keeps
+/// its answers), the pipeline's vertex slots (0 for the index buffer), the
+/// stage change count at the recording, and the bindings themselves
+/// `(address, size, stride-or-format, slot)` per used slot. A later draw
+/// stands on the recording when the bindings are unchanged and no change
+/// the stage logged since meets them (`stage::changes_in`) — an unrelated
+/// buffer change elsewhere no longer invalidates every list's inputs, and
+/// a remap of a bound address (a change at its range) still does.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct InputKey {
+    refresh: (u64, u64),
+    frame: u64,
+    seq: u64,
+    slots: u32,
+    binds: Vec<(u64, u32, u32, u32)>,
+}
 
 /// The host resource of a view made at a single slot of a list's own
 /// ([`State::held`]).
@@ -8590,11 +8602,45 @@ impl State {
         }
         let l = &list.list;
         // Before the finds: a change they do not see moves the count after.
-        let at = (list.refresh_key(), crate::descriptor::stage::buffer_seq(), crate::frame::current());
-        let vertex_key = (at.0, at.1, at.2, slots);
-        let index_key = (at.0, at.1, at.2, 0);
-        let vertex_stands = self.input_vertex == Some(vertex_key);
-        let index_stands = !indexed || self.input_index == Some(index_key);
+        let refresh = list.refresh_key();
+        let seq = crate::descriptor::stage::seq();
+        let frame = crate::frame::current();
+        // Whether nothing the stage logged since the recording meets the
+        // recorded bindings' ranges: a remap there changes the host copy a
+        // standing recording names (the old buffer_seq key caught it by
+        // invalidating on every buffer change anywhere; this is the same
+        // guard scoped to the ranges actually bound).
+        let unchanged = |key: &InputKey| match crate::descriptor::stage::changes_in(key.seq, seq) {
+            Some(changes) => key
+                .binds
+                .iter()
+                .all(|&(addr, size, _, _)| changes.iter().all(|&(a, b)| addr + u64::from(size) <= a || b <= addr)),
+            None => false,
+        };
+        let vertex_stands = self.input_vertex.as_ref().is_some_and(|k| {
+            k.refresh == refresh
+                && k.frame == frame
+                && k.slots == slots
+                && {
+                    let mut bi = k.binds.iter();
+                    (0..32).filter(|&s| slots & 1 << s != 0).all(|s| {
+                        let v = &self.vertex[s];
+                        bi.next()
+                            .is_some_and(|&(addr, size, stride, slot)| {
+                                slot == s as u32 && addr == v.address && size == v.size && stride == v.stride
+                            })
+                    }) && bi.next().is_none()
+                }
+                && unchanged(k)
+        });
+        let index_stands = !indexed
+            || self.input_index.as_ref().is_some_and(|k| {
+                k.refresh == refresh
+                    && k.frame == frame
+                    && k.binds.len() == 1
+                    && k.binds[0] == (self.index.address, self.index.size, self.index.format, 0)
+                    && unchanged(k)
+            });
         // What stands: its copies' use noted. In release builds, non-uploaded
         // copies already had `used_again()` stamped for `at.2` (this frame) on
         // the draw that recorded them and have no open write lock to track.
@@ -8644,7 +8690,14 @@ impl State {
                 }
             }
             if whole {
-                self.input_vertex = Some(vertex_key);
+                let mut binds = Vec::new();
+                for slot in 0..32 {
+                    if slots & 1 << slot != 0 {
+                        let v = &self.vertex[slot];
+                        binds.push((v.address, v.size, v.stride, slot as u32));
+                    }
+                }
+                self.input_vertex = Some(InputKey { refresh, frame, seq, slots, binds });
             }
         }
         if !index_stands {
@@ -8663,7 +8716,13 @@ impl State {
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
             self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
-            self.input_index = Some(index_key);
+            self.input_index = Some(InputKey {
+                refresh,
+                frame,
+                seq,
+                slots: 0,
+                binds: vec![(v.address, v.size, v.format, 0)],
+            });
         }
         true
     }
@@ -20483,8 +20542,8 @@ mod tests {
         s.noted_pipelines.insert(0x1234);
         s.upload_blocks.push(UploadBlock { start: 0x6000, len: 256, copy: None });
         s.part = 2;
-        s.input_vertex = Some(((5, 0), 7, 3, 1));
-        s.input_index = Some(((5, 0), 7, 3, 0));
+        s.input_vertex = Some(InputKey { refresh: (5, 0), seq: 7, frame: 3, slots: 1, binds: Vec::new() });
+        s.input_index = Some(InputKey { refresh: (5, 0), seq: 7, frame: 3, slots: 0, binds: Vec::new() });
         s.table_slots[0].resize_with(2, SlotTable::default);
         s.table_slots[0][1].table = 0x9000;
         s.table_slots[0][1].used = true;
@@ -20522,7 +20581,7 @@ mod tests {
         assert_eq!(s.part, 2);
         // But not what its input buffers were recorded from: the title's are
         // none again, and the next draw that reads them records them.
-        assert_eq!((s.input_vertex, s.input_index), (None, None));
+        assert!(s.input_vertex.is_none() && s.input_index.is_none());
         // Nothing of it is in the way of a reset proper.
         s.dynamic.clear();
         s.clear();
@@ -20595,16 +20654,16 @@ mod tests {
         let mut s = State::default();
         s.clear();
         // Recorded for a draw of the recording before, and standing.
-        let key: InputKey = ((5, 0), 7, 3, 0b11);
+        let key = InputKey { refresh: (5, 0), seq: 7, frame: 3, slots: 0b11, binds: Vec::new() };
         s.set_vertex_buffers(0, &[VertexView { address: 0x5000, size: 64, stride: 16 }]);
         s.index = IndexView { address: 0x7000, size: 12, format: 57 };
-        s.input_vertex = Some(key);
-        s.input_index = Some((key.0, key.1, key.2, 0));
+        s.input_vertex = Some(key.clone());
+        s.input_index = Some(InputKey { slots: 0, ..key.clone() });
         s.begin_segment_state(std::ptr::null());
         // The title's are none, and nothing stands for them: a draw that
         // reads input buffers sets the list's again, null ones too.
         assert_eq!((s.vertex[0], s.index), (VertexView::default(), IndexView::default()));
-        assert_eq!((s.input_vertex, s.input_index), (None, None));
+        assert!(s.input_vertex.is_none() && s.input_index.is_none());
         assert!(s.input_copies.is_empty());
         // The same buffers set again are recorded again, not taken as set.
         s.set_vertex_buffers(0, &[VertexView { address: 0x5000, size: 64, stride: 16 }]);

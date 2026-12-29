@@ -99,6 +99,13 @@ pub(crate) fn region_epoch(start: usize, end: usize) -> u64 {
 /// Monotonic asking counter; 0 means "never".
 static ASKED: AtomicU64 = AtomicU64::new(0);
 
+/// The asking counter now: journal entries noted from here on carry larger
+/// stamps, so a range copied whole at this stamp is proven unchanged later
+/// iff [`clean_ahead_or_journal`] finds no entry newer than it.
+pub(crate) fn asked_now() -> u64 {
+    ASKED.load(Ordering::Acquire)
+}
+
 /// Serializes `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` with recording its
 /// cleared pages into [`JOURNALS`] so concurrent askers cannot miss a reset,
 /// striped by 64 MiB address stripe so disjoint allocations run in parallel.
@@ -1288,14 +1295,31 @@ const PAGE_LIMIT: usize = FANOUT * DIR_PAGES;
 type PageLeaf = [u64; LEAF_PAGES / 64];
 type PageDirectory = [Option<Box<PageLeaf>>; FANOUT];
 
+/// Nonzero-word counts for one directory: per leaf, and leaves present.
+/// Kept in step at every word mutation (insert/remove/insert_range/
+/// take_words) so pruning in take_words is O(1) instead of scanning the
+/// leaf's 256 words and the directory's FANOUT slots per remap. Created
+/// and dropped together with the directory it counts for.
+struct DirCounts {
+    words: [u16; FANOUT],
+    leaves: u16,
+}
+
+impl Default for DirCounts {
+    fn default() -> Self {
+        Self { words: [0; FANOUT], leaves: 0 }
+    }
+}
+
 struct PageBits {
     roots: [Option<Box<PageDirectory>>; FANOUT],
+    counts: [Option<Box<DirCounts>>; FANOUT],
     len: usize,
 }
 
 impl PageBits {
     const fn new() -> Self {
-        Self { roots: [const { None }; FANOUT], len: 0 }
+        Self { roots: [const { None }; FANOUT], counts: [const { None }; FANOUT], len: 0 }
     }
 
     fn is_empty(&self) -> bool {
@@ -1315,23 +1339,43 @@ impl PageBits {
 
     #[inline]
     fn insert(&mut self, page: usize) {
-        let Some(root) = self.roots.get_mut(page / DIR_PAGES) else { return };
+        let root_idx = page / DIR_PAGES;
+        let Some(root) = self.roots.get_mut(root_idx) else { return };
         let dir = root.get_or_insert_with(|| Box::new([const { None }; FANOUT]));
-        let leaf = dir[page / LEAF_PAGES % FANOUT].get_or_insert_with(|| Box::new([0; LEAF_PAGES / 64]));
-        let word = &mut leaf[page % LEAF_PAGES / 64];
+        let leaf_idx = page / LEAF_PAGES % FANOUT;
+        let created = dir[leaf_idx].is_none();
+        let leaf = dir[leaf_idx].get_or_insert_with(|| Box::new([0; LEAF_PAGES / 64]));
+        let counts = self.counts[root_idx].get_or_insert_with(|| Box::new(DirCounts::default()));
+        if created {
+            counts.leaves += 1;
+        }
+        let wi = page % LEAF_PAGES / 64;
+        let before = leaf[wi];
         let mask = 1 << (page % 64);
-        self.len += usize::from(*word & mask == 0);
-        *word |= mask;
+        self.len += usize::from(before & mask == 0);
+        leaf[wi] = before | mask;
+        if before == 0 && leaf[wi] != 0 {
+            counts.words[leaf_idx] += 1;
+        }
     }
 
     #[inline]
     fn remove(&mut self, &page: &usize) -> bool {
-        let Some(Some(dir)) = self.roots.get_mut(page / DIR_PAGES) else { return false };
-        let Some(leaf) = &mut dir[page / LEAF_PAGES % FANOUT] else { return false };
+        let root_idx = page / DIR_PAGES;
+        let Some(Some(dir)) = self.roots.get_mut(root_idx) else { return false };
+        let leaf_idx = page / LEAF_PAGES % FANOUT;
+        let Some(leaf) = &mut dir[leaf_idx] else { return false };
         let word = &mut leaf[page % LEAF_PAGES / 64];
         let mask = 1 << (page % 64);
-        let had = *word & mask != 0;
+        let before = *word;
+        let had = before & mask != 0;
         *word &= !mask;
+        if let Some(counts) = self.counts[root_idx].as_deref_mut()
+            && before != 0
+            && *word == 0
+        {
+            counts.words[leaf_idx] -= 1;
+        }
         self.len -= usize::from(had);
         had
     }
@@ -1357,12 +1401,22 @@ impl PageBits {
             return;
         }
         for (a, b) in Self::spans(first, last, DIR_PAGES) {
-            let dir = self.roots[a / DIR_PAGES].get_or_insert_with(|| Box::new([const { None }; FANOUT]));
+            let root_idx = a / DIR_PAGES;
+            let dir = self.roots[root_idx].get_or_insert_with(|| Box::new([const { None }; FANOUT]));
+            let counts = self.counts[root_idx].get_or_insert_with(|| Box::new(DirCounts::default()));
             for (lo, hi) in Self::spans(a, b, LEAF_PAGES) {
-                let leaf = dir[lo / LEAF_PAGES % FANOUT].get_or_insert_with(|| Box::new([0; LEAF_PAGES / 64]));
+                let leaf_idx = lo / LEAF_PAGES % FANOUT;
+                if dir[leaf_idx].is_none() {
+                    counts.leaves += 1;
+                }
+                let leaf = dir[leaf_idx].get_or_insert_with(|| Box::new([0; LEAF_PAGES / 64]));
                 for (i, mask) in Self::words(lo, hi) {
                     self.len += (mask & !leaf[i]).count_ones() as usize;
+                    let before = leaf[i];
                     leaf[i] |= mask;
+                    if before == 0 && leaf[i] != 0 {
+                        counts.words[leaf_idx] += 1;
+                    }
                 }
             }
         }
@@ -1432,25 +1486,35 @@ impl PageBits {
             return;
         }
         for (a, b) in Self::spans(first, last, DIR_PAGES) {
-            let root = &mut self.roots[a / DIR_PAGES];
+            let root_idx = a / DIR_PAGES;
+            let root = &mut self.roots[root_idx];
             let Some(dir) = root else { continue };
+            let counts = self.counts[root_idx].get_or_insert_with(|| Box::new(DirCounts::default()));
+            debug_assert!(counts.leaves > 0, "counts exist exactly with their directory");
             let mut pruned = false;
             for (lo, hi) in Self::spans(a, b, LEAF_PAGES) {
-                let slot = &mut dir[lo / LEAF_PAGES % FANOUT];
+                let leaf_idx = lo / LEAF_PAGES % FANOUT;
+                let slot = &mut dir[leaf_idx];
                 let Some(leaf) = slot else { continue };
                 for (i, mask) in Self::words(lo, hi) {
-                    let bits = leaf[i] & mask;
+                    let before = leaf[i];
+                    let bits = before & mask;
                     leaf[i] &= !mask;
+                    if before != 0 && leaf[i] == 0 {
+                        counts.words[leaf_idx] -= 1;
+                    }
                     self.len -= bits.count_ones() as usize;
                     take(lo / LEAF_PAGES * LEAF_PAGES + i * 64, bits);
                 }
-                if leaf.iter().all(|&word| word == 0) {
+                if counts.words[leaf_idx] == 0 {
                     *slot = None;
+                    counts.leaves -= 1;
                     pruned = true;
                 }
             }
-            if pruned && dir.iter().all(Option::is_none) {
+            if pruned && counts.leaves == 0 {
                 *root = None;
+                self.counts[root_idx] = None;
             }
         }
     }

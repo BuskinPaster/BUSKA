@@ -116,6 +116,9 @@ pub(crate) struct Shader {
     /// Builds or consumes data in the title's culling chain.
     cull: bool,
     container: Vec<u8>,
+    /// The container's parsed console programs, parsed once for every
+    /// translation variant and classification that needs them.
+    programs: OnceLock<Result<Arc<[larp_shader::NativeProgram]>, String>>,
     /// Cached [`Shader::is_builder_spilled`] result (#1700).
     builder_spilled: OnceLock<bool>,
     /// Worker first-use bits (regular and quad, updated under QUEUE) and
@@ -127,6 +130,9 @@ pub(crate) struct Shader {
     unreplaced: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// The unpromoted translations ([`Shader::unpromoted_translated`]),
+    /// by quad-mask variant.
+    unpromoted: [OnceLock<Option<Translated>>; 2],
 }
 
 impl std::fmt::Debug for Shader {
@@ -230,6 +236,7 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
                 hash: full.to_hex()[..16].to_owned(),
                 cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, &bytes),
                 container: bytes.into_owned(),
+                programs: OnceLock::new(),
                 builder_spilled: OnceLock::new(),
                 translated: OnceLock::new(),
                 compile_started: CompileState {
@@ -238,6 +245,7 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
                 },
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
+                unpromoted: [OnceLock::new(), OnceLock::new()],
             });
             entry.insert(Arc::clone(&shader));
             shader
@@ -1683,6 +1691,10 @@ pub(crate) struct Translated {
     pub(crate) replaced: bool,
     /// Host DXIL bytecode; shed after warmup ([`shed_dxil`]) and reloaded from the on-disk shader cache on demand.
     dxil: Mutex<Option<Arc<[u8]>>>,
+    /// BLAKE3 of the DXIL bytes, taken when they are stored: the shed probe
+    /// compares digests, so shedding need not materialize the persisted
+    /// entry's bytes to prove they are the held ones.
+    dxil_digest: OnceLock<[u8; 32]>,
     plan: OnceLock<Arc<host::Plan>>,
 }
 
@@ -1690,6 +1702,7 @@ impl Translated {
     /// Moves `host.dxil` into the sheddable slot and records its bytes in `KEPT`.
     fn store_dxil(&mut self) {
         let bytes: Arc<[u8]> = Arc::from(std::mem::take(&mut self.host.dxil));
+        let _ = self.dxil_digest.set(*blake3::hash(&bytes[..]).as_bytes());
         let len = bytes.len() as u64;
         *self.dxil.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes);
         KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1702,20 +1715,30 @@ impl Translated {
 }
 
 impl Shader {
+    /// The container's parsed console programs, parsed once and shared by
+    /// every translation variant and classification of this shader.
+    fn programs(&self) -> Result<&Arc<[larp_shader::NativeProgram]>, &String> {
+        self.programs
+            .get_or_init(|| {
+                use larp_shader::{Container, FourCC};
+                let c = Container::parse(&self.container).map_err(|e| e.to_string())?;
+                let programs = match c.part(FourCC::DXIL) {
+                    Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+                    None => Vec::new(),
+                };
+                Ok(Arc::from(programs))
+            })
+            .as_ref()
+    }
+
     /// Returns whether this compute shader has a spilled user-data table
     /// (console ray-tracing structure builder), caching the result (#1700).
     pub(crate) fn is_builder_spilled(&self) -> bool {
         *self.builder_spilled.get_or_init(|| {
-            use larp_shader::{Container, FourCC};
             if self.stage != "compute" {
                 return false;
             }
-            let Ok(c) = Container::parse(&self.container) else {
-                return false;
-            };
-            c.part(FourCC::DXIL)
-                .and_then(|part| larp_shader::native_programs(part.data).ok())
-                .is_some_and(|programs| programs.iter().any(larp_shader::spill::is_spilled))
+            self.programs().is_ok_and(|programs| programs.iter().any(larp_shader::spill::is_spilled))
         })
     }
 
@@ -1748,18 +1771,19 @@ impl Shader {
             KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[3].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             *held = Some(Arc::clone(&bytes));
+            let _ = t.dxil_digest.get_or_init(|| *blake3::hash(&bytes[..]).as_bytes());
         }
         Some(bytes)
     }
     /// Sheds held DXIL when safely reloadable; returns bytes freed. Never sheds `container`.
     pub(crate) fn shed_dxil_if_safe(&self, quad: bool) -> Option<u64> {
-        self.shed_dxil_if_safe_with(quad, shed_dxil_enabled(), &crate::shader_cache::cached_dxil)
+        self.shed_dxil_if_safe_with(quad, shed_dxil_enabled(), &crate::shader_cache::cached_dxil_digest)
     }
     fn shed_dxil_if_safe_with(
         &self,
         quad: bool,
         enabled: bool,
-        probe: &dyn Fn(&[u8], bool) -> Option<Vec<u8>>,
+        probe: &dyn Fn(&[u8], bool) -> Option<[u8; 32]>,
     ) -> Option<u64> {
         if !enabled || self.container.is_empty() {
             return None;
@@ -1768,12 +1792,12 @@ impl Shader {
         shed_slot(slot, &self.container, quad, probe)
     }
     pub(crate) fn shed_unreplaced_if_safe(&self) -> Option<u64> {
-        self.shed_unreplaced_if_safe_with(shed_dxil_enabled(), &crate::shader_cache::cached_dxil)
+        self.shed_unreplaced_if_safe_with(shed_dxil_enabled(), &crate::shader_cache::cached_dxil_digest)
     }
     fn shed_unreplaced_if_safe_with(
         &self,
         enabled: bool,
-        probe: &dyn Fn(&[u8], bool) -> Option<Vec<u8>>,
+        probe: &dyn Fn(&[u8], bool) -> Option<[u8; 32]>,
     ) -> Option<u64> {
         if !enabled || self.container.is_empty() {
             return None;
@@ -1800,19 +1824,18 @@ impl Shader {
         timed_result(
             &self.translated,
             || {
-                let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
                 // Its replacement's bindings depend on the view heap's limits: they are settled first, and a
                 // second thread waits here while the first one probes.
                 crate::descriptor::host::probe_view_limit();
                 let unpromoted = crate::shader_cache::replacement_abi(&self.container, &self.hash, Some(self.stage));
-                let mut done = translate(&self.container, false, unpromoted, spill_cell);
+                let mut done = self.translate_shader(false, unpromoted);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
                 let mut without = false;
                 if let Err(e) = &done
-                    && let Some(t) = untranslated(&self.container, &self.hash, Some(self.stage), spill_cell)
+                    && let Some(t) = self.untranslated_shader(&self.hash, Some(self.stage))
                 {
                     tracing::debug!(
                         stage = self.stage,
@@ -1932,9 +1955,8 @@ impl Shader {
             if self.container.is_empty() {
                 return None;
             }
-            let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
             let zone = larp_tracy::zone!("shader translation (unreplaced fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&self.container, false, false, spill_cell);
+            let done = self.translate_shader(false, false);
             drop(zone);
             match done {
                 Ok(mut t) => { t.store_dxil(); Some(t) },
@@ -1953,21 +1975,15 @@ impl Shader {
 
     /// The translation with no binding promoted out of its tables
     /// (`larp_shader::emit::with_promote_cbvs_disabled`) and no replacement:
-    /// the stage's smallest set of root parameters. Stored in a side table so
-    /// `struct Shader`'s layout stays unchanged across parallel workers.
+    /// the stage's smallest set of root parameters. One slot per quad
+    /// variant on the shader itself (the side table it replaced keyed by
+    /// the 16-hex log hash, which another container could share).
     #[inline(always)]
     pub(crate) fn unpromoted_translated(&self, quad: bool) -> Option<&Translated> {
         if self.container.is_empty() {
             return self.translated();
         }
-        static UNPROMOTED: std::sync::LazyLock<
-            Mutex<HashMap<(String, &'static str, bool), &'static OnceLock<Option<Translated>>>>,
-        > = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
-        let slot: &'static OnceLock<Option<Translated>> = {
-            let mut map = UNPROMOTED.lock().unwrap_or_else(|e| e.into_inner());
-            let key = (self.hash.clone(), self.stage, quad);
-            *map.entry(key).or_insert_with(|| Box::leak(Box::new(OnceLock::new())))
-        };
+        let slot = &self.unpromoted[usize::from(quad)];
         if let Some(t) = slot.get() {
             return t.as_ref();
         }
@@ -1976,20 +1992,19 @@ impl Shader {
 
     #[cold]
     #[inline(never)]
-    fn unpromoted_translated_slow(
-        &self,
-        slot: &'static OnceLock<Option<Translated>>,
+    fn unpromoted_translated_slow<'a>(
+        &'a self,
+        slot: &'a OnceLock<Option<Translated>>,
         quad: bool,
-    ) -> Option<&'static Translated> {
+    ) -> Option<&'a Translated> {
         timed(slot, || {
-            let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
             let zone = larp_tracy::zone!(
                 "shader translation (unpromoted fallback)",
                 "{} {}",
                 self.stage,
                 self.hash
             );
-            let done = translate(&self.container, quad, true, spill_cell);
+            let done = self.translate_shader(quad, true);
             drop(zone);
             match done {
                 Ok(mut t) => {
@@ -2034,11 +2049,11 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true, false, None);
+                let done = self.translate_shader(true, false);
                 drop(zone);
                 match done {
                     Ok(mut t) => { t.store_dxil();
-                        let first = depth_first(&self.container);
+                        let first = self.depth_first();
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
                             hash = %self.hash,
@@ -2062,21 +2077,77 @@ impl Shader {
             },
         )
     }
+
+    /// The translation of this shader, or with `quad_masked` its quad mask
+    /// variant (`larp_shader::emit::translate_quad_masked`).
+    fn translate_shader(&self, quad_masked: bool, unpromoted: bool) -> Result<Translated, String> {
+        // The translation depends on it (a view index past a capped heap).
+        crate::descriptor::host::probe_view_limit();
+        let programs = self.programs()?;
+        if self.stage == "compute" {
+            let _ = self.builder_spilled.set(programs.iter().any(larp_shader::spill::is_spilled));
+        }
+        let host = if quad_masked && unpromoted {
+            crate::shader_cache::host_shader_quad_unpromoted(&self.container)?
+        } else if quad_masked {
+            crate::shader_cache::host_shader_quad_masked(&self.container)?
+        } else if unpromoted {
+            crate::shader_cache::host_shader_unpromoted(&self.container)?
+        } else {
+            crate::shader_cache::host_shader(&self.container)?
+        };
+        Ok(native_half(host, programs))
+    }
+
+    /// This shader does not translate: what its replacement binds when the
+    /// folder has one with an interface (`shader_replace::without_translation`),
+    /// and the console resources its code reads, as [`Self::translate_shader`] gives them.
+    fn untranslated_shader(&self, hash: &str, stage: Option<&str>) -> Option<Translated> {
+        let programs = self.programs().ok()?;
+        if self.stage == "compute" {
+            let _ = self.builder_spilled.set(programs.iter().any(larp_shader::spill::is_spilled));
+        }
+        use larp_shader::HwStage;
+        let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
+        let stage = stage.or_else(|| crate::shader_replace::stage_name(native.stage))?;
+        let host = crate::shader_replace::without_translation(hash, stage, native)?;
+        Some(native_half(host, programs))
+    }
+
+    /// Whether the console depth-tests this pixel program before it runs
+    /// (its depth control's test-before-the-program bit, 12, with no depth,
+    /// stencil or coverage export, bits 0 to 2 and 8). For the diagnostics'
+    /// counts: the translation declares such a program early depth and stencil
+    /// to the host unless its outputs' kinds forbid it (`larp_shader`
+    /// `lower::early_depth`), and its quad mask variant does not.
+    fn depth_first(&self) -> bool {
+        use larp_shader::{HwStage, native::StageIo};
+        let Ok(programs) = self.programs() else {
+            return false;
+        };
+        programs.iter().any(|p| {
+            matches!((p.stage, &p.io), (HwStage::Ps, StageIo::Ps { db_shader_control, .. })
+                if db_shader_control & 1 << 12 != 0 && db_shader_control & (0b111 | 1 << 8) == 0)
+        })
+    }
 }
 
-/// Only a read of the persisted variant can justify dropping the held bytes.
+/// Only a read of the persisted variant can justify dropping the held bytes:
+/// the probe returns the persisted DXIL's digest ([`crate::shader_cache::cached_dxil_digest`]),
+/// compared against the digest taken when the held bytes were stored.
 fn shed_slot(
     slot: &OnceLock<Option<Translated>>,
     container: &[u8],
     quad: bool,
-    probe: &dyn Fn(&[u8], bool) -> Option<Vec<u8>>,
+    probe: &dyn Fn(&[u8], bool) -> Option<[u8; 32]>,
 ) -> Option<u64> {
     let t = slot.get()?.as_ref()?;
     if t.replaced {
         return None;
     }
     let held = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
-    if probe(container, quad).as_deref() != Some(&held[..]) {
+    let _ = &held;
+    if probe(container, quad).as_ref() != Some(t.dxil_digest.get()?) {
         return None;
     }
     let taken = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).take()?;
@@ -2114,26 +2185,6 @@ fn timed_result(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Opti
     t
 }
 
-/// Whether the console depth-tests the pixel program of `container` before it
-/// runs (its depth control's test-before-the-program bit, 12, with no depth,
-/// stencil or coverage export, bits 0 to 2 and 8). For the diagnostics'
-/// counts: the translation declares such a program early depth and stencil
-/// to the host unless its outputs' kinds forbid it (`larp_shader`
-/// `lower::early_depth`), and its quad mask variant does not.
-fn depth_first(container: &[u8]) -> bool {
-    use larp_shader::{Container, FourCC, HwStage, native::StageIo};
-    let Some(programs) = Container::parse(container)
-        .ok()
-        .and_then(|c| larp_shader::native_programs(c.part(FourCC::DXIL)?.data).ok())
-    else {
-        return false;
-    };
-    programs.iter().any(|p| {
-        matches!((p.stage, &p.io), (HwStage::Ps, StageIo::Ps { db_shader_control, .. })
-            if db_shader_control & 1 << 12 != 0 && db_shader_control & (0b111 | 1 << 8) == 0)
-    })
-}
-
 /// The pixel stage of the quad mask variant of a pipeline that has none, for
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing.
@@ -2146,7 +2197,8 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
             return None;
         }
     };
-    let dxil = Arc::from(std::mem::take(&mut host.dxil));
+    let dxil: Arc<[u8]> = Arc::from(std::mem::take(&mut host.dxil));
+    let dxil_digest = *blake3::hash(&dxil[..]).as_bytes();
     let translated = OnceLock::new();
     let _ = translated.set(Some(Translated {
         host,
@@ -2157,6 +2209,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         threads: None,
         replaced: false,
         dxil: Mutex::new(Some(dxil)),
+        dxil_digest: OnceLock::from(dxil_digest),
         plan: OnceLock::new(),
     }));
     Some(Arc::new(Shader {
@@ -2165,11 +2218,13 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         hash: format!("{}-quad-mask", first.hash),
         cull: false,
         container: Vec::new(),
+        programs: OnceLock::new(),
         builder_spilled: OnceLock::new(),
         translated,
         compile_started: Default::default(),
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
+        unpromoted: [OnceLock::new(), OnceLock::new()],
     }))
 }
 
@@ -2270,49 +2325,18 @@ fn untranslated(
     let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
     let stage = stage.or_else(|| crate::shader_replace::stage_name(native.stage))?;
     let host = crate::shader_replace::without_translation(hash, stage, native)?;
-    Some(native_half(host, programs))
-}
-
-/// The translation of `container`, or with `quad_masked` its quad mask variant
-/// (`larp_shader::emit::translate_quad_masked`).
-fn translate(
-    container: &[u8],
-    quad_masked: bool,
-    unpromoted: bool,
-    builder_spilled: Option<&OnceLock<bool>>,
-) -> Result<Translated, String> {
-    use larp_shader::{Container, FourCC};
-    // The translation depends on it (a view index past a capped heap).
-    crate::descriptor::host::probe_view_limit();
-    let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let programs = match c.part(FourCC::DXIL) {
-        Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
-        None => Vec::new(),
-    };
-    if let Some(cell) = builder_spilled {
-        let _ = cell.set(programs.iter().any(larp_shader::spill::is_spilled));
-    }
-    let host = if quad_masked && unpromoted {
-        crate::shader_cache::host_shader_quad_unpromoted(container)?
-    } else if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
-    } else if unpromoted {
-        crate::shader_cache::host_shader_unpromoted(container)?
-    } else {
-        crate::shader_cache::host_shader(container)?
-    };
-    Ok(native_half(host, programs))
+    Some(native_half(host, &programs))
 }
 
 /// [`Translated`] of `host` and the console programs of its container.
-fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
+fn native_half(host: larp_shader::emit::HostShader, programs: &[larp_shader::NativeProgram]) -> Translated {
     use larp_shader::HwStage;
     let (mut stores, mut stores_by_address, mut stores_images) = if programs.is_empty() {
         (true, true, true)
     } else {
         (false, false, false)
     };
-    for program in &programs {
+    for program in programs {
         if stores && stores_by_address && stores_images {
             break;
         }
@@ -2321,21 +2345,21 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         stores_by_address |= a;
         stores_images |= i;
     }
-    let threads = programs.iter().find_map(|p| match p.io {
+    let threads = programs.iter().find_map(|p| match &p.io {
         larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
     });
     let used = programs
-        .into_iter()
+        .iter()
         .find(|p| {
             matches!(
                 p.stage,
                 HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
             )
         })
-        .map(|p| p.used)
+        .map(|p| p.used.clone())
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, dxil: Mutex::new(None), plan: OnceLock::new() }
+    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, dxil: Mutex::new(None), dxil_digest: OnceLock::new(), plan: OnceLock::new() }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -3181,7 +3205,7 @@ mod shed_tests {
         }
     }
     fn translated(dxil: Vec<u8>, replaced: bool) -> Translated {
-        let mut t = Translated { host: host_shader(dxil), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced, dxil: Mutex::new(None), plan: OnceLock::new() };
+        let mut t = Translated { host: host_shader(dxil), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced, dxil: Mutex::new(None), dxil_digest: OnceLock::new(), plan: OnceLock::new() };
         t.store_dxil();
         t
     }
@@ -3190,7 +3214,7 @@ mod shed_tests {
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), programs: OnceLock::new(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock, unpromoted: [OnceLock::new(), OnceLock::new()] }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {
@@ -3211,7 +3235,10 @@ mod shed_tests {
             }
         });
         assert_eq!(shader.compile_started.translation.get().is_some(), hot_flags_cache());
-        assert_eq!(shader.shed_dxil_if_safe_with(false, true, &|_, _| Some(vec![1, 2])), Some(2));
+        assert_eq!(
+            shader.shed_dxil_if_safe_with(false, true, &|_, _| Some(*blake3::hash(&[1u8, 2][..]).as_bytes())),
+            Some(2)
+        );
         assert!(std::ptr::eq(shader.translated().unwrap(), original));
         assert!(original.dxil.lock().unwrap().is_none());
     }
@@ -3228,7 +3255,7 @@ mod shed_tests {
     #[test]
     fn store_dxil_moves_host_dxil_into_sheddable_slot() {
         let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
-        let mut t = Translated { host: host_shader(vec![1, 2, 3, 4]), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced: false, dxil: Mutex::new(None), plan: OnceLock::new() };
+        let mut t = Translated { host: host_shader(vec![1, 2, 3, 4]), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced: false, dxil: Mutex::new(None), dxil_digest: OnceLock::new(), plan: OnceLock::new() };
         let before = kept();
         t.store_dxil();
         assert!(t.host.dxil.is_empty());
@@ -3248,7 +3275,7 @@ mod shed_tests {
         };
         let probe = |_: &[u8], quad: bool| {
             assert!(!quad);
-            Some(vec![1, 2, 3, 4])
+            Some(*blake3::hash(&[1u8, 2, 3, 4][..]).as_bytes())
         };
         assert_eq!(s.shed_dxil_if_safe_with(false, true, &probe), Some(4));
         assert_eq!(s.container, b"fake-container-normal".to_vec(), "container must never be shed");
@@ -3263,7 +3290,7 @@ mod shed_tests {
         };
         let probe_q = |_: &[u8], quad: bool| {
             assert!(quad);
-            Some(vec![5, 6, 7])
+            Some(*blake3::hash(&[5u8, 6, 7][..]).as_bytes())
         };
         assert_eq!(q.shed_dxil_if_safe_with(true, true, &probe_q), Some(3));
         assert_eq!(q.container, b"fake-container-quad".to_vec(), "container must never be shed");
@@ -3274,7 +3301,7 @@ mod shed_tests {
     #[test]
     fn shed_dxil_opt_out_replaced_and_unpersisted_are_not_shed() {
         let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
-        let probe = |_: &[u8], _: bool| Some(vec![1u8, 2]);
+        let probe = |_: &[u8], _: bool| Some(*blake3::hash(&[1u8, 2][..]).as_bytes());
         let s = shader("pixel", b"fake-container-optout", Some(translated(vec![1, 2], false)), None);
         assert_eq!(s.shed_dxil_if_safe_with(false, false, &probe), None);
         assert!(s.translated().unwrap().dxil.lock().unwrap().is_some());
@@ -3316,7 +3343,7 @@ mod shed_tests {
         let persisted = |container: &[u8], quad: bool| {
             assert_eq!(container, b"fallback");
             assert!(!quad);
-            Some(vec![4])
+            Some(*blake3::hash(&[4u8][..]).as_bytes())
         };
         assert_eq!(r.shed_unreplaced_if_safe_with(true, &persisted), Some(1));
         rebalance(r.translated().unwrap());

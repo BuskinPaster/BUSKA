@@ -1018,7 +1018,7 @@ function mountShell(): void {
   listenForClose()
   window.addEventListener('resize', fitShell)
   void document.fonts.ready.then(fitShell)
-  const brandMark = `<svg class="brand-mark" xmlns="http://www.w3.org/2000/svg" viewBox="588 545 360 363" width="30" height="30" aria-hidden="true" data-tauri-drag-region><g class="mark" fill="var(--accent, #ff7412)"><mask id="dawn-brand-cut" maskUnits="userSpaceOnUse" x="588" y="545" width="360" height="363"><rect x="588" y="545" width="360" height="363" fill="white"/><path fill="black" class="ink" d="M622 644Q615 621 636 621H690Q708 621 715 640L766 780L825 655Q852 585 916 612Q929 619 922 632Q858 618 835 671Q882 637 907 666Q868 655 814 716Q865 681 893 696Q853 696 798 766Q830 734 875 732L818 841Q807 861 790 861H749Q721 861 708 831Z"/></mask><path mask="url(#dawn-brand-cut)" d="M588 630Q588 545 673 545H863Q948 545 948 630V823Q948 908 863 908H673Q588 908 588 823Z"/></g></svg>`
+  const brandMark = `<svg class="brand-mark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" width="30" height="30" aria-hidden="true" data-tauri-drag-region><g class="mark"><rect x="2" y="2" width="996" height="996" rx="220" fill="var(--accent, #ff7412)"/><path fill="#fff" fill-rule="evenodd" d="M225 175L225 800L225 824L249 824L249 806L617 803L682 787L727 760L752 730L767 698L774 654L771 611L759 577L739 545L707 514L672 494L672 480L729 436L754 386L753 315L725 261L680 223L607 196L275 190L274 175ZM420 562L515 557L546 566L571 597L567 637L551 657L525 667L422 669ZM420 328L517 323L546 330L570 355L569 393L555 412L531 423L424 428L419 422Z"/></g></svg>`
   closeDropdown(app)
   app.innerHTML = `
     <div class="app-frame" id="app-frame">

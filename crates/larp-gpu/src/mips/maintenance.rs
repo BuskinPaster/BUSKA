@@ -135,7 +135,7 @@ fn prepare(caller: Caller) {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let Some(order) = candidates(&MIPS, &sparse.ids, caller) else {
+    let Some(order) = candidates(&MIPS, &sparse, caller) else {
         return;
     };
     #[cfg(feature = "replay")]
@@ -219,8 +219,80 @@ fn users_all_shown(store: &Store, g: &Group) -> bool {
     }
 }
 
-fn candidates(lock: &RwLock<Option<Mips>>, sparse: &[u64], caller: Caller) -> Option<Vec<Group>> {
+/// What the last full candidate scan ran on: the sparse heaps, their
+/// revisions and the pressure (all from [`sparse_heaps`]), plus a
+/// fingerprint of the scan's inputs in the store. A pass whose key still
+/// matches (and ran within [`SCAN_TTL`]) would build the same groups, so
+/// it is skipped: the TTL bounds how long an input the fingerprint cannot
+/// see (an async settle landing) can delay the next pass.
+struct ScanKey {
+    /// The handles lock instance scanned (the process has one:
+    /// `MIPS`; tests make several, and a fresh store can reuse a dropped
+    /// one's addresses, fingerprint included).
+    lock: usize,
+    ids: Vec<u64>,
+    revisions: [u64; COMPACT_HEAPS],
+    pressure: Pressure,
+    page: usize,
+    fingerprint: u64,
+    at: std::time::Instant,
+}
+
+const SCAN_TTL: std::time::Duration = std::time::Duration::from_millis(250);
+static LAST_SCAN: Mutex<Option<ScanKey>> = Mutex::new(None);
+
+/// Mixes everything [`candidates`] reads for the heaps in `sparse`: slot
+/// generations, the hosted textures shown, movability inputs and the
+/// store's kept/by-name shapes those slots resolve through.
+fn scan_fingerprint(m: &Mips, sparse: &[u64]) -> u64 {
     let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |v: u64| {
+        h ^= v.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        h = h.rotate_left(27).wrapping_mul(0x1_0000_01b3);
+    };
+    mix(m.store.kept.len() as u64);
+    mix(m.store.by_name.len() as u64);
+    mix(m.store
+        .kept
+        .values()
+        .any(|name| m.store.by_name.get(name).is_some_and(|s| rank(s.hosted.heap()).is_some()))
+        as u64);
+    for (index, slot) in m.slots.iter().enumerate() {
+        let Some(r) = slot.record.as_ref() else { continue };
+        let Some((_, _, hosted)) = r.shown.as_ref() else { continue };
+        if rank(hosted.heap()).is_none() {
+            continue;
+        }
+        mix(index as u64);
+        mix(slot.generation as u64);
+        mix(Arc::as_ptr(hosted) as usize as u64);
+        mix(r.changes.is_empty() as u64);
+        mix(hosted.settled() as u64);
+        match &r.loaded {
+            None => mix(0),
+            Some(l) => {
+                mix(1);
+                mix(l.objects as u64);
+                mix(l.landing.is_none() as u64);
+                mix(l.readback.on_card(hosted) as u64);
+                mix(l.row_epoch);
+            }
+        }
+        match r.shown_name {
+            Some(name) => {
+                mix(((name.path as u64) << 32) | name.index as u64);
+                mix(name.first as u64);
+                mix(m.store.by_name.get(&name).map_or(0, |s| s.users as u64));
+            }
+            None => mix(u64::MAX),
+        }
+    }
+    h
+}
+
+fn candidates(lock: &RwLock<Option<Mips>>, sparse: &SparseHeaps, caller: Caller) -> Option<Vec<Group>> {
+    let rank = |heap: u64| sparse.ids.iter().position(|&h| h == heap);
     let mut guard = caller.acquire_read(lock)?;
     let has_sparse_kept = guard.as_ref().is_some_and(|m| {
         !m.store.kept.is_empty()
@@ -245,6 +317,36 @@ fn candidates(lock: &RwLock<Option<Mips>>, sparse: &[u64], caller: Caller) -> Op
         guard = caller.acquire_read(lock)?;
     }
     let m = guard.as_ref()?;
+    // The skip cache is for the one process store only: another lock's
+    // store (tests) can reuse a dropped store's addresses, fingerprint
+    // included, and must always scan.
+    if std::ptr::eq(lock, &MIPS) {
+        // Skip the full scan when nothing it reads has changed since the
+        // last one (see ScanKey): the groups would come out the same.
+        let fingerprint = scan_fingerprint(m, &sparse.ids);
+        let mut last = LAST_SCAN.lock().unwrap_or_else(|e| e.into_inner());
+        let unchanged = last.as_ref().is_some_and(|k| {
+            k.lock == lock as *const RwLock<Option<Mips>> as usize
+                && k.at.elapsed() < SCAN_TTL
+                && k.ids == sparse.ids
+                && k.revisions == sparse.revisions
+                && k.pressure == sparse.pressure
+                && k.page == sparse.page
+                && k.fingerprint == fingerprint
+        });
+        if unchanged {
+            return None;
+        }
+        *last = Some(ScanKey {
+            lock: lock as *const RwLock<Option<Mips>> as usize,
+            ids: sparse.ids.clone(),
+            revisions: sparse.revisions,
+            pressure: sparse.pressure,
+            page: sparse.page,
+            fingerprint,
+            at: std::time::Instant::now(),
+        });
+    }
     let mut groups: HashMap<*const Hosted, Group> = HashMap::new();
     let mut blocked = HashSet::new();
     for (index, slot) in m.slots.iter().enumerate() {

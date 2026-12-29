@@ -16,11 +16,20 @@ impl CacheKey {
 
     /// The same key for callers that consume their conversion in memory.
     pub fn for_version(id: &str, version: u32, input: &[u8]) -> Self {
+        Self::for_version_parts(id, version, &[input])
+    }
+
+    /// [`Self::for_version`] over the concatenation of `parts`, hashed
+    /// incrementally: the identical key without allocating the joined
+    /// buffer (part lists here end in a whole shader container).
+    pub fn for_version_parts(id: &str, version: u32, parts: &[&[u8]]) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(id.as_bytes());
         h.update(&[0]);
         h.update(&version.to_le_bytes());
-        h.update(input);
+        for part in parts {
+            h.update(part);
+        }
         CacheKey(h.finalize())
     }
 

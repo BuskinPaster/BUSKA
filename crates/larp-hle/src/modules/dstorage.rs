@@ -1748,6 +1748,51 @@ pub fn destination_in_flight(at: usize, len: usize) -> bool {
     in_flight(&scheduler.lock(), at, len)
 }
 
+/// Every destination range a read enqueued or running writes, sorted and
+/// merged: the batched form of [`destination_in_flight`] for callers that
+/// ask many times under the title's lock (`larp_gpu::pager`'s free and
+/// settle passes), where no new submission can start meanwhile. Ranges a
+/// read finished since the snapshot was taken read as still in flight
+/// here (conservative: reuse is deferred, never stolen from a writer).
+pub fn destinations_snapshot() -> Vec<(usize, usize)> {
+    let Some(scheduler) = scheduler() else {
+        return Vec::new();
+    };
+    let lanes = scheduler.lock();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let push = |ranges: &mut Vec<(usize, usize)>, d: Option<(usize, usize)>| {
+        if let Some((a, n)) = d {
+            ranges.push((a, a.saturating_add(n.max(1))));
+        }
+    };
+    for l in lanes.lanes.values() {
+        {
+            let batch = l.unsubmitted.lock().unwrap_or_else(|e| e.into_inner());
+            for c in &batch.commands {
+                if let Command::Read(r, _) = c {
+                    push(&mut ranges, r.address_destination());
+                }
+            }
+        }
+        for r in &l.reads {
+            push(&mut ranges, r.1.address_destination());
+        }
+        for &d in l.running.values() {
+            push(&mut ranges, d);
+        }
+    }
+    drop(lanes);
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if range.0 <= last.1 => last.1 = last.1.max(range.1),
+            _ => merged.push(range),
+        }
+    }
+    merged
+}
+
 fn in_flight(lanes: &Lanes, at: usize, len: usize) -> bool {
     let end = at.saturating_add(len.max(1));
     let meets = |d: Option<(usize, usize)>| d.is_some_and(|(a, n)| a < end && at < a.saturating_add(n.max(1)));

@@ -247,17 +247,24 @@ pub(crate) static TAKER: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(
 /// changes: a thread that takes the lock again and again within the same
 /// tenth of a second reads the line and leaves it shared.
 pub(crate) fn took(which: usize) {
+    // The taker naming is diagnostics output only (the stall report): in
+    // release this runs on every watch-guard/journal lock acquisition, so
+    // the body compiles out with the counter above it.
     #[cfg(feature = "diagnostics")]
-    if let Some(s) = slot() {
-        s.counts[1].store(s.counts[1].load(Relaxed) + 1, Relaxed);
+    {
+        if let Some(s) = slot() {
+            s.counts[1].store(s.counts[1].load(Relaxed) + 1, Relaxed);
+        }
+        let (thread, at) = (u64::from(thread_id()), coarse());
+        if TAKER[which][0].load(Relaxed) != thread {
+            TAKER[which][0].store(thread, Relaxed);
+        }
+        if TAKER[which][1].load(Relaxed) != at {
+            TAKER[which][1].store(at, Relaxed);
+        }
     }
-    let (thread, at) = (u64::from(thread_id()), coarse());
-    if TAKER[which][0].load(Relaxed) != thread {
-        TAKER[which][0].store(thread, Relaxed);
-    }
-    if TAKER[which][1].load(Relaxed) != at {
-        TAKER[which][1].store(at, Relaxed);
-    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = which;
 }
 
 /// The seconds without a new frame after which the stall is said

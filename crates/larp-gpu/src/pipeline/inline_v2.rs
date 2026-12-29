@@ -619,7 +619,8 @@ impl Variants {
 }
 
 fn owned(shader: &Shader, t: &Translated, mut host: HostShader) -> Arc<Shader> {
-    let dxil = Arc::from(std::mem::take(&mut host.dxil));
+    let dxil: Arc<[u8]> = Arc::from(std::mem::take(&mut host.dxil));
+    let dxil_digest = *blake3::hash(&dxil[..]).as_bytes();
     let selected = Translated {
         host,
         used: t.used.clone(),
@@ -629,6 +630,7 @@ fn owned(shader: &Shader, t: &Translated, mut host: HostShader) -> Arc<Shader> {
         threads: t.threads,
         replaced: false,
         dxil: Mutex::new(Some(dxil)),
+        dxil_digest: OnceLock::from(dxil_digest),
         plan: OnceLock::new(),
     };
     Arc::new(Shader {
@@ -636,11 +638,13 @@ fn owned(shader: &Shader, t: &Translated, mut host: HostShader) -> Arc<Shader> {
         hash: shader.hash.clone(),
         cull: shader.cull,
         container: shader.container.clone(),
+        programs: OnceLock::new(),
         builder_spilled: OnceLock::new(),
         compile_started: Default::default(),
         translated: OnceLock::from(Some(selected)),
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
+        unpromoted: [OnceLock::new(), OnceLock::new()],
     })
 }
 
@@ -1053,7 +1057,7 @@ mod tests {
                     let container = Container::parse(bytes).unwrap();
                     let programs =
                         larp_shader::native_programs(container.part(FourCC::DXIL).unwrap().data).unwrap();
-                    let t = super::super::native_half(s.clone(), programs);
+                    let t = super::super::native_half(s.clone(), &programs);
                     if t.stores || t.stores_by_address || t.stores_images {
                         return Err(Reason::Special);
                     }
@@ -1100,7 +1104,7 @@ mod tests {
                     if live.translated.get().is_none() {
                         let c = Container::parse(bytes).unwrap();
                         let programs = larp_shader::native_programs(c.part(FourCC::DXIL).unwrap().data).unwrap();
-                        let mut t = super::super::native_half(s.clone(), programs);
+                        let mut t = super::super::native_half(s.clone(), &programs);
                         t.store_dxil();
                         assert!(live.translated.set(Some(t)).is_ok());
                     }
@@ -1116,7 +1120,7 @@ mod tests {
                         // The base cache can only reload the unmodified program.
                         assert!(
                             stage
-                                .shed_dxil_if_safe_with(false, true, &|_, _| Some(s.dxil.clone()))
+                                .shed_dxil_if_safe_with(false, true, &|_, _| Some(*blake3::hash(&s.dxil[..]).as_bytes()))
                                 .is_none()
                         );
                         assert!(stage.dxil_bytes(false, false).unwrap().as_ref() == out.dxil, "{hash}");

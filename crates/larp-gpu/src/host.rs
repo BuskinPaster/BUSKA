@@ -19942,9 +19942,33 @@ impl HostList {
     /// in one run (6.8 MB; "moves 19 ms" with the refreshes' own reads).
     pub(crate) fn defer_copy(&self, dst: *mut u8, src: *const u8, len: usize, from: StepFrom) {
         let mut deferred = self.deferred();
-        deferred
-            .copies
-            .push(Step::Copy(dst as usize, src as usize, len, from));
+        let (dst, src) = (dst as usize, src as usize);
+        // Coalesce with the previous step when it is the same kind of copy
+        // continuing exactly where it ended, on both sides: one
+        // `copy_mapped` of the summed length writes the same bytes to the
+        // same places at the same submit point. The disjointness guard
+        // keeps sequential-copy overlap semantics out of it (a merged
+        // copy must not read bytes an earlier copy just wrote).
+        let merged = match deferred.copies.last_mut() {
+            Some(Step::Copy(pdst, psrc, plen, pfrom))
+                if *pfrom == from
+                    && *plen > 0
+                    && len > 0
+                    && dst.checked_sub(*pdst) == Some(*plen)
+                    && src.checked_sub(*psrc) == Some(*plen)
+                    && plen.checked_add(len).is_some_and(|total| {
+                        psrc.checked_add(total).is_some_and(|send| send <= *pdst)
+                            || pdst.checked_add(total).is_some_and(|dend| dend <= *psrc)
+                    }) =>
+            {
+                *plen += len;
+                true
+            }
+            _ => false,
+        };
+        if !merged {
+            deferred.copies.push(Step::Copy(dst, src, len, from));
+        }
         deferred.refreshed.clear();
         deferred.gpu_written.clear();
         self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
@@ -20207,8 +20231,35 @@ impl HostList {
         if deferred.at_close.hold(dst as usize, src as usize, len, from) {
             return FillDisposition::AtClose;
         }
-        deferred.copies.push(Step::Fill(dst as usize, src as usize, len, from));
-        if src == original { FillDisposition::DeferredOriginal } else { FillDisposition::Redirected }
+        // Coalesce with the previous step when it is the same kind of fill
+        // continuing exactly where it ended, on both sides (mirrors
+        // defer_copy): one submission copy writes the same bytes to the
+        // same places. A merged fill the card planner cannot take as one
+        // range falls back to the CPU fill there, with the same bytes.
+        // The disposition is unaffected: it describes this fill's timing
+        // (held at close, or deferred), decided above.
+        let (dst, src) = (dst as usize, src as usize);
+        let merged = match deferred.copies.last_mut() {
+            Some(Step::Fill(pdst, psrc, plen, pfrom))
+                if *pfrom == from
+                    && *plen > 0
+                    && len > 0
+                    && dst.checked_sub(*pdst) == Some(*plen)
+                    && src.checked_sub(*psrc) == Some(*plen)
+                    && plen.checked_add(len).is_some_and(|total| {
+                        psrc.checked_add(total).is_some_and(|send| send <= *pdst)
+                            || pdst.checked_add(total).is_some_and(|dend| dend <= *psrc)
+                    }) =>
+            {
+                *plen += len;
+                true
+            }
+            _ => false,
+        };
+        if !merged {
+            deferred.copies.push(Step::Fill(dst, src, len, from));
+        }
+        if src == original as usize { FillDisposition::DeferredOriginal } else { FillDisposition::Redirected }
     }
 
     /// Snapshot an upload whose source the title may reuse before submission.

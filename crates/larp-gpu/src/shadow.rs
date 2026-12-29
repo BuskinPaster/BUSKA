@@ -107,17 +107,22 @@ pub(crate) struct Shadow {
     verified: Mutex<Vec<u64>>,
     /// Clean spans `(from, to) -> (guarded, asked_at, region_epoch)` for O(1)
     /// skip checks without scanning `copied`.
-    clean_spans: Mutex<crate::host::FastMap<(usize, usize), (bool, u64, u64)>>,
+    clean_spans: std::sync::RwLock<crate::host::FastMap<(usize, usize), (bool, u64, u64)>>,
+    /// Ranges copied whole by [`Shadow::take_exact`] proven unchanged since:
+    /// `(from, to) -> (asked stamp taken before that copy, region epoch
+    /// after it)`. A later take skips the copy only when
+    /// `watch::clean_ahead_or_journal` proves the range unwritten since;
+    /// where the journal cannot say (unwatched memory), it copies as before.
+    exact_cache: Mutex<crate::host::FastMap<(usize, usize), (u64, u64)>>,
     /// Whether the memory is write-watched: unknown, yes, no, or guarded view.
     watched: AtomicU8,
-    /// Ranges shaders of a submission not yet copied back may be writing:
-    /// title memory there is older than the copy.
-    pending: Mutex<Pending>,
+    /// Ranges shaders of a submission not yet copied back may be writing
+    /// ([`Pending`]), and how many submissions declared each ([`Flights`]):
+    /// one lock, as every flights access was already made under pending's.
+    /// Title memory in those ranges is older than the copy.
+    pending: Mutex<PendingFlights>,
     /// Lock-free hint: true whenever `pending` may be non-empty.
     has_pending: AtomicBool,
-    /// How many submissions not yet copied back declared each range of `pending` ([`Flights`]). Locked inside `pending`'s
-    /// lock.
-    flights: Mutex<Flights>,
     /// The copy's bytes before the submission ran, for the ranges its
     /// shaders write (`pending`), each at its offset in the copy: what the
     /// GPU wrote differs. Room for the whole copy; only those ranges' bytes
@@ -819,6 +824,13 @@ impl Flights {
         }
         free
     }
+}
+
+/// [`Pending`] with its [`Flights`], under one lock (see the field).
+#[derive(Default)]
+struct PendingFlights {
+    pending: Pending,
+    flights: Flights,
 }
 
 /// The merge of what the card wrote in a stretch of a copy. `now` is what
@@ -2764,11 +2776,11 @@ impl Shadow {
             len,
             copied: Mutex::new(copied),
             verified: Mutex::new(verified),
-            clean_spans: Mutex::default(),
+            clean_spans: std::sync::RwLock::default(),
+            exact_cache: Mutex::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             has_pending: AtomicBool::new(false),
-            flights: Mutex::default(),
             before: Mutex::default(),
             used: AtomicU64::new(crate::host::moment()),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
@@ -3195,13 +3207,13 @@ impl Shadow {
             return;
         }
         let range = (address, address + len);
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        self.flights.lock().unwrap_or_else(|e| e.into_inner()).declare(range, PREPARED.load(Ordering::Relaxed));
-        if pending.contains(&range) {
+        let mut both = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        both.flights.declare(range, PREPARED.load(Ordering::Relaxed));
+        if both.pending.contains(&range) {
             return;
         }
-        pending.push(range);
-        pending.closed.insert(range);
+        both.pending.push(range);
+        both.pending.closed.insert(range);
         self.has_pending.store(true, Ordering::Release);
     }
 
@@ -3221,34 +3233,30 @@ impl Shadow {
             MAPPED[3].fetch_add(1, Ordering::Relaxed);
         }
         let range = (address, address + len);
-        let mut pending = locked(&self.pending, 2);
+        let mut both = locked(&self.pending, 2);
         #[cfg(feature = "diagnostics")]
         {
             SNAP_STATS[0].fetch_add(1, Ordering::Relaxed);
-            SNAP_STATS[1].fetch_add(pending.len() as u64, Ordering::Relaxed);
+            SNAP_STATS[1].fetch_add(both.pending.len() as u64, Ordering::Relaxed);
+            SNAP_STATS[11].fetch_add(both.flights.0.len() as u64, Ordering::Relaxed);
         }
         // Counted for this submission (once), whether or not an earlier one
         // still holds the range (the copy-back runs on its own thread).
-        {
-            let mut flights = locked(&self.flights, 3);
-            #[cfg(feature = "diagnostics")]
-            SNAP_STATS[11].fetch_add(flights.0.len() as u64, Ordering::Relaxed);
-            flights.declare(range, PREPARED.load(Ordering::Relaxed));
-        }
+        both.flights.declare(range, PREPARED.load(Ordering::Relaxed));
         // Dispatches declare the same ranges thousands of times. A range
         // declared closed only (`closing`) has no snapshot yet: it gets one
         // now, as a range shaders write.
-        if pending.contains(&range) {
-            if !pending.closed(&range) || self.card.is_some() {
+        if both.pending.contains(&range) {
+            if !both.pending.closed(&range) || self.card.is_some() {
                 return;
             }
-            pending.closed.remove(&range);
+            both.pending.closed.remove(&range);
         }
         // In the card's memory: no snapshot. What shaders wrote is found on
         // the card (`Host::card_before` reads the declared ranges from the
         // lists).
         if self.card.is_some() {
-            pending.push(range);
+            both.pending.push(range);
             self.has_pending.store(true, Ordering::Release);
             return;
         }
@@ -3256,10 +3264,10 @@ impl Shadow {
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
         let mut parts = vec![self.inside(address, len)];
-        for &(a, e) in pending.iter() {
+        for &(a, e) in both.pending.iter() {
             // (Most declared ranges lie elsewhere in the copy. A closed
             // range has no bytes in the snapshot.)
-            if e <= address || a >= address + len || (a, e) == range || pending.closed(&(a, e)) {
+            if e <= address || a >= address + len || (a, e) == range || both.pending.closed(&(a, e)) {
                 continue;
             }
             let (a, e) = self.inside(a, e - a);
@@ -3281,9 +3289,10 @@ impl Shadow {
                 break;
             }
         }
-        pending.push(range);
+        both.pending.push(range);
         self.has_pending.store(true, Ordering::Release);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
+        #[cfg(feature = "diagnostics")]
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         if self.mapped {
             mapped_read(0, taken);
@@ -3388,13 +3397,20 @@ impl Shadow {
     /// Offsets `[from, to)` of the copy are compared with the snapshot: for
     /// the frame line's counts.
     fn compared(&self, from: usize, to: usize) {
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = (from, to);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::BackCompared, (to - from) as u64);
-        let (bytes, ranges) = if self.window { (2, 5) } else { (3, 6) };
-        BACK_CLASS[bytes].fetch_add((to - from) as u64, Ordering::Relaxed);
-        BACK_CLASS[ranges].fetch_add(1, Ordering::Relaxed);
-        if !self.window && self.len >= 1 << 20 {
-            BACK_CLASS[4].fetch_add((to - from) as u64, Ordering::Relaxed);
+        // BACK_CLASS feeds only the frame-rate line (`back_line`): gated
+        // with the copystat counter above it.
+        #[cfg(feature = "diagnostics")]
+        {
+            let (bytes, ranges) = if self.window { (2, 5) } else { (3, 6) };
+            BACK_CLASS[bytes].fetch_add((to - from) as u64, Ordering::Relaxed);
+            BACK_CLASS[ranges].fetch_add(1, Ordering::Relaxed);
+            if !self.window && self.len >= 1 << 20 {
+                BACK_CLASS[4].fetch_add((to - from) as u64, Ordering::Relaxed);
+            }
         }
     }
 
@@ -3482,17 +3498,17 @@ impl Shadow {
     /// those of one of them (each once), and a range is done with when the
     /// last submission that declared it is ([`Flights`]).
     pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let free = self.flights.lock().unwrap_or_else(|e| e.into_inner()).done(ranges);
+        let mut both = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let free = both.flights.done(ranges);
         if !free.is_empty() {
             if free.len() <= 4 {
-                pending.retain(|r| !free.contains(r));
+                both.pending.retain(|r| !free.contains(r));
             } else {
                 let free: crate::host::FastSet<(usize, usize)> = free.into_iter().collect();
-                pending.retain(|r| !free.contains(r));
+                both.pending.retain(|r| !free.contains(r));
             }
         }
-        if !pending.is_empty() {
+        if !both.pending.is_empty() {
             return;
         }
         self.has_pending.store(false, Ordering::Release);
@@ -3522,13 +3538,14 @@ impl Shadow {
     /// writing ([`Shadow::writing`], [`Shadow::closing`]) not yet done.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn holds(&self, range: (usize, usize)) -> bool {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains(&range)
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).pending.contains(&range)
     }
 
     /// Whether shaders of a submission not yet copied back may be writing
     /// the copy.
     pub(crate) fn writes_pending(&self) -> bool {
-        self.has_pending.load(Ordering::Acquire) && !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        self.has_pending.load(Ordering::Acquire)
+            && !self.pending.lock().unwrap_or_else(|e| e.into_inner()).pending.is_empty()
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
@@ -3553,6 +3570,7 @@ impl Shadow {
             .pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .pending
             .iter()
             .filter(|&&(a, e)| a < to && e > from)
             .map(|&(a, e)| (a.max(from), e.min(to)))
@@ -3601,7 +3619,8 @@ impl Shadow {
         // flight writes them over whatever is put in now, and the step
         // that reads them is itself done on the card behind it.
         let busy: Vec<(usize, usize)> = {
-            let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let both = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let pending = &both.pending;
             pending
                 .iter()
                 .filter(|&&(a, e)| a < to && e > from && !pending.closed(&(a, e)))
@@ -3920,9 +3939,18 @@ impl Shadow {
     fn update_free(&self, from: usize, to: usize) -> usize {
         let mode = self.watched.load(Ordering::Relaxed);
         if mode != NOT_WATCHED {
-            let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = spans.get_mut(&(from, to)) {
-                let (is_guarded, last_asked, prev_ep) = *entry;
+            // Shared-read lookup: the verdict is taken on copied values
+            // with no lock held (as the slow path below already drops its
+            // lock before asking), and the refreshed epoch is published
+            // under the write lock only if the entry is still the one the
+            // verdict was taken on.
+            let cached = self
+                .clean_spans
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(from, to))
+                .copied();
+            if let Some((is_guarded, last_asked, prev_ep)) = cached {
                 let still_clean = if is_guarded && mode == WATCHED_GUARDED {
                     crate::watch::clean_guarded_or_journal(from, to, last_asked, Some(prev_ep))
                 } else if !is_guarded && mode == 1 {
@@ -3931,7 +3959,13 @@ impl Shadow {
                     None
                 };
                 if let Some(new_ep) = still_clean {
-                    entry.2 = new_ep;
+                    let mut spans = self.clean_spans.write().unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = spans.get_mut(&(from, to))
+                        && entry.0 == is_guarded
+                        && entry.1 == last_asked
+                    {
+                        entry.2 = new_ep;
+                    }
                     drop(spans);
                     #[cfg(feature = "diagnostics")]
                     {
@@ -3944,7 +3978,6 @@ impl Shadow {
                 }
             }
 
-            drop(spans);
             let skip = cold_skip();
             let mut written = Scratch::take(&WATCH_SCRATCH);
             let mut marks = Scratch::take(&MARKS_SCRATCH);
@@ -3968,7 +4001,7 @@ impl Shadow {
                     let copied =
                         self.copy_stale(from, to, now, &written, &[], skip.then_some(marks.as_slice()));
                     if let Some(ep) = crate::watch::clean_guarded_or_journal(from, to, now, None) {
-                        let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut spans = self.clean_spans.write().unwrap_or_else(|e| e.into_inner());
                         if spans.len() >= 8192 {
                             spans.clear();
                         }
@@ -4014,7 +4047,7 @@ impl Shadow {
                     skip.then_some(marks.as_slice()),
                 );
                 if let Some(ep) = crate::watch::clean_ahead_or_journal(from, to, now, None) {
-                    let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut spans = self.clean_spans.write().unwrap_or_else(|e| e.into_inner());
                     if spans.len() >= 8192 {
                         spans.clear();
                     }
@@ -4046,7 +4079,7 @@ impl Shadow {
                 let copied =
                     self.copy_stale(from, to, now, &written, &[], skip.then_some(marks.as_slice()));
                 if let Some(ep) = crate::watch::clean_guarded_or_journal(from, to, now, None) {
-                    let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut spans = self.clean_spans.write().unwrap_or_else(|e| e.into_inner());
                     if spans.len() >= 8192 {
                         spans.clear();
                     }
@@ -4209,6 +4242,23 @@ impl Shadow {
         };
         let mut copied = 0;
         for &(lo, hi) in free {
+            // Proven unchanged since this range was last copied whole (the
+            // journal either matches the cached region epoch or has no
+            // entry newer than the stamp taken before that copy): the host
+            // copy already holds these bytes. Where the journal cannot say
+            // (unwatched memory), fall through and copy as before.
+            {
+                let mut cache = self.exact_cache.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(&(asked, ep)) = cache.get(&(lo, hi))
+                    && let Some(new_ep) = crate::watch::clean_ahead_or_journal(lo, hi, asked, Some(ep))
+                {
+                    cache.insert((lo, hi), (asked, new_ep));
+                    continue;
+                }
+            }
+            // Stamp before copying: a write landing during the copy is
+            // journaled with a newer stamp and forces the next take to copy.
+            let stamp = crate::watch::asked_now();
             // Final ranges there (`crate::finals`): taken once per
             // generation, then left alone.
             let once = |a: usize, b: usize| {
@@ -4223,6 +4273,11 @@ impl Shadow {
                 Some((ranges, bytes)) => bytes + ranges.into_iter().map(plain).sum::<usize>(),
                 None => plain((lo, hi)),
             };
+            let mut cache = self.exact_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= 1024 {
+                cache.clear();
+            }
+            cache.insert((lo, hi), (stamp, crate::watch::region_epoch(lo, hi)));
         }
         (count, copied, skipped)
     }
@@ -4244,6 +4299,7 @@ impl Shadow {
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .pending
             .iter()
             .filter(|&&(a, e)| a < to && e > from)
             .map(|&(a, e)| (a.max(from), e.min(to)))

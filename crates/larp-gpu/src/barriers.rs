@@ -2137,11 +2137,13 @@ fn record_ordered(globals: &[Global], textures: &[Texture], prefix: usize, emit:
     emit(&groups[..count]);
 }
 
-/// Finalized barriers from one or more consecutive title calls.
+/// Finalized barriers from one or more consecutive title calls. Storage is
+/// inline for the common small call (a title barrier group is usually a
+/// handful of entries), so neither `new` nor a clone allocates.
 #[derive(Clone, Default)]
 pub(crate) struct Batch {
-    globals: Vec<Global>,
-    textures: Vec<Texture>,
+    globals: smallvec::SmallVec<[Global; 8]>,
+    textures: smallvec::SmallVec<[Texture; 8]>,
     /// Number of textures queued before the single contiguous global group.
     prefix: usize,
 }
@@ -2195,7 +2197,11 @@ fn mixed_hazard(textures: &[Texture], globals: &[Global]) -> bool {
 
 impl Batch {
     pub(crate) fn new(globals: &[Global], textures: &[Texture]) -> Self {
-        Self { globals: globals.to_vec(), textures: textures.to_vec(), prefix: 0 }
+        Self {
+            globals: smallvec::SmallVec::from_slice(globals),
+            textures: smallvec::SmallVec::from_slice(textures),
+            prefix: 0,
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -2209,10 +2215,23 @@ impl Batch {
         // Do not retain an exceptional run spanning many groups on
         // every pooled command list. Keep up to one full group per kind.
         if self.globals.capacity() > MOST_RECORDS as usize {
-            self.globals = Vec::new();
+            self.globals = smallvec::SmallVec::new();
         }
         if self.textures.capacity() > MOST_RECORDS as usize {
-            self.textures = Vec::new();
+            self.textures = smallvec::SmallVec::new();
+        }
+    }
+
+    /// Full [`dedup_globals_with`] over `globals` (via a Vec: the pass is
+    /// written against Vec), as `dedup_globals` ran on the Vec storage
+    /// before. An append-only incremental dedup is not equivalent: entries
+    /// the covers pass drops change where later entries merge, so the
+    /// whole run is re-deduped on each merge (see the equivalence test).
+    fn dedup_full(&mut self) {
+        if self.globals.len() > 1 {
+            let mut v: Vec<Global> = self.globals.to_vec();
+            dedup_globals_with(&mut v, barrier_merge_enabled());
+            self.globals = smallvec::SmallVec::from_vec(v);
         }
     }
 
@@ -2253,7 +2272,7 @@ impl Batch {
             let had_globals = !self.globals.is_empty();
             self.globals.extend_from_slice(globals);
             if had_globals {
-                dedup_globals(&mut self.globals);
+                self.dedup_full();
             }
         }
         self.textures.extend_from_slice(textures);
@@ -2261,7 +2280,7 @@ impl Batch {
     }
 
     pub(crate) fn full(&self) -> bool {
-        self.textures.is_empty() && self.globals == [FULL]
+        self.textures.is_empty() && self.globals.as_slice() == [FULL]
     }
 
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList7) {
@@ -3063,7 +3082,66 @@ mod tests {
         batch.globals.reserve(MOST_RECORDS as usize + 1);
         batch.textures.reserve(MOST_RECORDS as usize + 1);
         batch.clear();
-        assert_eq!((batch.globals.capacity(), batch.textures.capacity()), (0, 0));
+        // Inline storage now: a cleared batch reports its inline capacity,
+        // with no heap allocation retained.
+        assert_eq!((batch.globals.capacity(), batch.textures.capacity()), (8, 8));
+    }
+
+    #[test]
+    fn repeated_merge_matches_vec_simulation() {
+        // Pool without ordering-boundary entries (FULL, splits, NO_ACCESS):
+        // those refuse the merge in try_merge_with before any dedup runs.
+        let syncs = [SYNC_ALL, SYNC_DRAW, SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_DRAW | SYNC_PIXEL_SHADING];
+        let accesses = [
+            ACCESS_COMMON,
+            ACCESS_SHADER_RESOURCE,
+            ACCESS_UNORDERED_ACCESS,
+            ACCESS_CONSTANT_BUFFER,
+            ACCESS_COPY_SOURCE,
+        ];
+        let mut pool: Vec<Global> = Vec::new();
+        for &sync in &syncs {
+            for &a0 in &accesses {
+                for &a1 in &accesses {
+                    let g = Global { sync: [sync, sync], access: [a0, a1] };
+                    if g != FULL {
+                        pool.push(g);
+                    }
+                }
+            }
+        }
+        let mut state: u64 = 0x9e37_79b1_85eb_ca87;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            pool[(state >> 33) as usize % pool.len()]
+        };
+        // Segments as the production caller drives them: a refused merge
+        // (a FULL formed by merging is an ordering boundary) closes the
+        // pending batch and starts a fresh one. The reference simulates
+        // the merge algorithm itself on a Vec (extend, then dedup when
+        // merging into a non-empty batch): repeated dedup is not the same
+        // as one dedup over the concatenation, and Batch must match the
+        // simulation, which is the pre-SmallVec behavior.
+        let mut pending = Batch::default();
+        let mut reference: Vec<Global> = Vec::new();
+        for chunk in [3usize, 1, 4, 2, 5, 1, 3, 6, 2, 4, 1, 3, 5, 2, 4, 6, 1, 2, 3, 4] {
+            let entries: Vec<Global> = (0..chunk).map(|_| next()).collect();
+            if !pending.try_merge(&entries, &[]) {
+                assert_eq!(pending.globals.as_slice(), reference.as_slice(), "segment before refusal");
+                pending = Batch::default();
+                reference = Vec::new();
+                assert!(pending.try_merge(&entries, &[]), "merge refused on empty batch");
+            } else {
+                let had = !reference.is_empty();
+                reference.extend_from_slice(&entries);
+                if had && reference.len() > 1 {
+                    dedup_globals_with(&mut reference, true);
+                }
+                continue;
+            }
+            reference.extend_from_slice(&entries);
+        }
+        assert_eq!(pending.globals.as_slice(), reference.as_slice());
     }
 
     #[test]
@@ -3144,7 +3222,7 @@ mod tests {
             for g in [order[0], order[1], order[0]] {
                 assert!(pending.try_merge(&[g], &[]));
             }
-            assert_eq!(pending.globals, order);
+            assert_eq!(pending.globals.as_slice(), &order);
         }
         let full = Batch::new(&[FULL], &[]);
         let out = folded(&[full.clone(), full], true);
@@ -3186,7 +3264,7 @@ mod tests {
         assert!(!pending.try_merge_with(&[g], &[], false));
         assert!(pending.try_merge_with(&[g], &[], true));
         assert!(pending.try_merge_with(&[g], &[], true));
-        assert_eq!(pending.globals, [g]);
+        assert_eq!(pending.globals.as_slice(), &[g]);
         assert_eq!(pending.prefix, 1);
         record_ordered(&pending.globals, &pending.textures, pending.prefix, |groups| {
             assert_eq!(groups.len(), 2);

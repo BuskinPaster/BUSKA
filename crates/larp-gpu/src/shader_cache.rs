@@ -510,17 +510,20 @@ fn output_key(
     rules: &[u8; 32],
     container: &[u8],
 ) -> CacheKey {
-    let input = [
-        b"vodka out\0".as_slice(),
-        &FORMAT.to_le_bytes(),
-        signature,
-        &digest.to_be_bytes(),
-        &[u8::from(wave32), u8::from(diagnostics)],
-        rules,
-        container,
-    ]
-    .concat();
-    CacheKey::for_version(id, 3, &input)
+    let flags = [u8::from(wave32), u8::from(diagnostics)];
+    CacheKey::for_version_parts(
+        id,
+        3,
+        &[
+            b"vodka out\0",
+            &FORMAT.to_le_bytes(),
+            signature,
+            &digest.to_be_bytes(),
+            &flags,
+            rules,
+            container,
+        ],
+    )
 }
 
 fn translation_key(state: &BuildState, container: &[u8], variant: Variant, strips: Strips) -> Lookup {
@@ -570,6 +573,37 @@ pub(crate) fn cached_dxil_variant(container: &[u8], quad: bool, unpromoted: bool
         return None;
     }
     CACHE.cached_dxil(|| translation_key(&state, container, variant, postfx_strips(container)))
+}
+
+/// The digest form of the shed probe ([`cached_dxil`]): what the persisted
+/// variant's DXIL hashes to, validated exactly as [`read_shader`] validates
+/// it (entry digest over the body, and the output-basis body digest), but
+/// without decoding the entry into a HostShader or copying its DXIL out.
+pub(crate) fn cached_dxil_digest(container: &[u8], quad: bool) -> Option<[u8; 32]> {
+    let variant = if quad { Variant::Quad } else { Variant::Base };
+    let disk = CACHE.disk.get()?;
+    let state = build();
+    if !state.ready {
+        return None;
+    }
+    let lookup = translation_key(&state, container, variant, postfx_strips(container));
+    let bytes = std::fs::read(disk.cache.path_for(&lookup.key)).ok()?;
+    let (body, digest) = bytes.split_last_chunk::<{ blake3::OUT_LEN }>()?;
+    if entry_digest(&lookup.key, body).as_bytes() != digest {
+        return None;
+    }
+    if let KeyBasis::Output { digest: expected, .. } = lookup.basis
+        && digest_body_bytes(body) != expected
+    {
+        return None;
+    }
+    // Body layout (encode_body): MAGIC, stage word, DXIL length word, DXIL.
+    let payload = body.strip_prefix(MAGIC)?;
+    let (_stage, rest) = payload.split_at_checked(4)?;
+    let (len_word, rest) = rest.split_at_checked(4)?;
+    let n = u32::from_le_bytes(len_word.try_into().ok()?) as usize;
+    let dxil = rest.get(..n)?;
+    lookup.allowed().then(|| *blake3::hash(dxil).as_bytes())
 }
 
 fn translation(container: &[u8], variant: Variant) -> Result<HostShader, String> {
@@ -751,16 +785,9 @@ fn cache_key(
     container: &[u8],
 ) -> CacheKey {
     let _zone = larp_tracy::zone!("cache: look up");
-    let input = [
-        &build[..],
-        &[u8::from(wave32)],
-        &[u8::from(diagnostics)],
-        &rules[..],
-        container,
-    ]
-    .concat();
+    let flags = [u8::from(wave32), u8::from(diagnostics)];
     // Version 2 distinguishes translations made for 32-lane hosts.
-    CacheKey::for_version(id, 2, &input)
+    CacheKey::for_version_parts(id, 2, &[&build[..], &flags, &rules[..], container])
 }
 
 struct Opened {

@@ -1048,6 +1048,37 @@ fn count(hash: &str, what: usize) {
         }
     }
 }
+/// Said-once-per-program marks for the one-time warnings below. Table
+/// programs are marked by an atomic bit (no lock, no linear string scan on
+/// the per-bind callers); hashes outside the table (declared replacements)
+/// fall back to a locked set. `say` returns true only for the first caller,
+/// so the warning stream is unchanged.
+struct SaidOnce {
+    bits: [AtomicU64; (larp_shader::emit::sites::PROGRAMS + 63) / 64],
+    extra: OnceLock<Mutex<std::collections::HashSet<String>>>,
+}
+
+impl SaidOnce {
+    const fn new() -> Self {
+        Self {
+            bits: [const { AtomicU64::new(0) }; (larp_shader::emit::sites::PROGRAMS + 63) / 64],
+            extra: OnceLock::new(),
+        }
+    }
+
+    fn say(&self, hash: &str) -> bool {
+        if let Some(k) = u64::from_str_radix(hash, 16).ok().and_then(larp_shader::emit::sites::program) {
+            self.bits[k / 64].fetch_or(1 << (k % 64), Ordering::Relaxed) & (1 << (k % 64)) == 0
+        } else {
+            self.extra
+                .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(hash.to_owned())
+        }
+    }
+}
+
 /// Most private scratch bytes used in one call, including full TLAS builds.
 static SCRATCH_MOST: AtomicU64 = AtomicU64::new(0);
 
@@ -2929,10 +2960,8 @@ fn drop_unbuilt() -> bool {
 
 /// A dispatch of the program `hash` dropped by [`drop_unbuilt`]'s rule: said once per program.
 fn dropped_unbuilt(hash: &str, title: u64, why: &str) {
-    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if !said.iter().any(|h| h == hash) {
-        said.push(hash.to_owned());
+    static SAID: SaidOnce = SaidOnce::new();
+    if SAID.say(hash) {
         tracing::warn!(
             hash,
             title = format_args!("{title:#x}"),
@@ -3896,10 +3925,8 @@ pub(crate) fn counters() -> Option<u64> {
 /// A listed program bound with its walks (its translation without queries).
 pub(crate) fn walks_bound(hash: &str) {
     count(hash, P_WALKS_BOUND);
-    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if !said.iter().any(|h| h == hash) {
-        said.push(hash.to_owned());
+    static SAID: SaidOnce = SaidOnce::new();
+    if SAID.say(hash) {
         tracing::warn!(hash, "host ray tracing: a program with query sites runs with its walks (its translation says why)");
     }
 }
@@ -3921,10 +3948,8 @@ pub(crate) fn walks_unbuilt(hash: &str) -> bool {
     if !run {
         dropped_unbuilt(hash, 0, "its walks of the console's structures, which nothing builds");
     } else {
-        static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
-        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if !said.iter().any(|h| h == hash) {
-            said.push(hash.to_owned());
+        static SAID: SaidOnce = SaidOnce::new();
+        if SAID.say(hash) {
             tracing::warn!(
                 hash,
                 "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"

@@ -590,7 +590,7 @@ fn finish_decommits(batch: Option<PendingBatch>) {
         } else if let Some((page, order, prefix)) = st.trimming.remove(&item.page).flatten() {
             // The prefix was freed during an off-lock retry. Reunite it
             // with any tail still committed before making it reusable.
-            st.give(page, order, prefix + item.committed);
+            st.give(page, order, prefix + item.committed, None);
             // The freeing thread already enforced its cap without this
             // block. Use the current cap and leave eviction I/O off-lock.
             st.enforce_cap(st.warm_cap);
@@ -637,6 +637,49 @@ pub(crate) fn requested_budget_mb() -> u64 {
 /// Whether a storage read the layer serves, not finished, writes `[at, at +
 /// len)` (`larp_hle` dstorage `destination_in_flight`).
 static IN_FLIGHT: OnceLock<fn(usize, usize) -> bool> = OnceLock::new();
+/// The batched form of [`IN_FLIGHT`]: every destination range in flight,
+/// sorted and merged (`larp_hle` dstorage `destinations_snapshot`).
+static IN_FLIGHT_RANGES: OnceLock<fn() -> Vec<(usize, usize)>> = OnceLock::new();
+
+/// One snapshot of the destinations storage writes ([`IN_FLIGHT_RANGES`]),
+/// for a batch of asks under the title's lock (a free map's chunks, a
+/// settle pass): no new submission starts meanwhile, and a read that
+/// finished since reads as still writing (reuse deferred, never stolen).
+struct InFlight {
+    ranges: Vec<(usize, usize)>,
+}
+
+impl InFlight {
+    fn snapshot() -> Self {
+        // Not counted in IN_FLIGHT_ASKS/NS: those count the live per-range
+        // asks a snapshot replaces (one take per batch, not per range).
+        let mut ranges = IN_FLIGHT_RANGES.get().map_or_else(Vec::new, |f| f());
+        // The hook returns sorted, merged ranges; sort/merge here anyway so
+        // `written`'s predecessor check holds for any hook.
+        ranges.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            match merged.last_mut() {
+                Some(last) if range.0 <= last.1 => last.1 = last.1.max(range.1),
+                _ => merged.push(range),
+            }
+        }
+        Self { ranges: merged }
+    }
+
+    /// Whether `[at, at + len)` meets a destination in the snapshot.
+    /// Ranges are sorted and merged, so only the last one starting before
+    /// the query's end can meet it.
+    fn written(&self, at: usize, len: usize) -> bool {
+        let end = at.saturating_add(len.max(1));
+        let i = self.ranges.partition_point(|&(start, _)| start < end);
+        i != 0 && self.ranges[i - 1].1 > at
+    }
+
+    fn written_at(&self, base: usize, page: u32, order: usize) -> bool {
+        self.written(base + page as usize * PAGE, PAGE << order)
+    }
+}
 /// Writers hold ARENA_LIFECYCLE. Keep the odd interval to two stores so
 /// readers never spin on a lock, storage request or host memory operation.
 struct ArenaPublication {
@@ -701,9 +744,15 @@ pub(crate) fn in_arena(at: usize, len: usize) -> bool {
 /// title keeps its lock and counters, `in_flight` whether a storage read
 /// still writes a range, and `budget` the launch's category-scaling target.
 /// Call before the title runs.
-pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option<u64>) {
+pub fn install(
+    title: Title,
+    in_flight: fn(usize, usize) -> bool,
+    in_flight_ranges: fn() -> Vec<(usize, usize)>,
+    budget: Option<u64>,
+) {
     let _ = TITLE.set(title);
     let _ = IN_FLIGHT.set(in_flight);
+    let _ = IN_FLIGHT_RANGES.set(in_flight_ranges);
     ASKED.store(budget.unwrap_or(0), Relaxed);
 }
 
@@ -1143,6 +1192,13 @@ struct Attempt {
     allow_reclaim: bool,
     used_warm: bool,
     checked_slots: [bool; 2],
+    /// Settled resting/inherited blocks once for this attempt: a map takes
+    /// many chunks, and re-settling re-walks every still-written entry
+    /// (each a locked dstorage interval query) per chunk. Nothing frees
+    /// into `resting` mid-attempt (frees are their own attempt, and a
+    /// reclaim retry starts a fresh `Attempt`), so one settle hands out
+    /// exactly what settling per chunk would.
+    settled: bool,
 }
 
 #[derive(Debug)]
@@ -1245,7 +1301,7 @@ fn sweep_to(cap: impl FnOnce(&mut State) -> u64) -> Option<u64> {
         let mut guard = STATE.try_lock().ok()?;
         let Some(st) = guard.as_mut() else { return Some(0) };
         let cap = cap(st);
-        st.settle_inherited(16);
+        st.settle_inherited(16, &InFlight::snapshot());
         st.enforce_cap_within(cap, 16);
         st.take_pending_up_to(16)
     };
@@ -1399,7 +1455,9 @@ impl State {
     }
 
     /// Never cache, decommit or recycle a destination while storage writes it.
-    fn give(&mut self, page: u32, order: usize, committed: u32) {
+    /// `snap` is the batch's [`InFlight`] snapshot when the caller runs
+    /// under the title's lock; off-lock callers pass None (live asks).
+    fn give(&mut self, page: u32, order: usize, committed: u32, snap: Option<&InFlight>) {
         // A failed trim can be retried while the map's owner is freeing it.
         // Never let a growing reuse race VirtualFree on that same tail.
         if committed < 1 << order && let Some(prefix) = self.trimming.get_mut(&(page + committed)) {
@@ -1407,7 +1465,8 @@ impl State {
             return;
         }
         let committed = self.absorb_pending_tail(page, order, committed);
-        if self.written(page, order) {
+        let written = snap.map_or_else(|| self.written(page, order), |s| s.written_at(self.base, page, order));
+        if written {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
         } else if self.admission().refuses(self.warm.bytes, committed) {
@@ -1511,9 +1570,9 @@ impl State {
         true
     }
 
-    fn settle_inherited(&mut self, limit: usize) {
+    fn settle_inherited(&mut self, limit: usize, snap: &InFlight) {
         self.inherited.retain(|&page| {
-            if self.pending_decommits.len() >= limit || Self::written_at(self.base, page, 0) {
+            if self.pending_decommits.len() >= limit || snap.written_at(self.base, page, 0) {
                 return true;
             }
             self.pending_decommits.push(PendingDecommit { page, order: Some(0), committed: 1 });
@@ -1522,11 +1581,12 @@ impl State {
     }
 
     fn settle_for_take(&mut self) {
-        self.settle_inherited(usize::MAX);
+        let snap = InFlight::snapshot();
+        self.settle_inherited(usize::MAX, &snap);
         let (base, admission) = (self.base, self.admission());
         settle_resting(
             &mut self.resting,
-            |page, order| Self::written_at(base, page, order),
+            |page, order| snap.written_at(base, page, order),
             |page, order, committed| {
                 // Kept up to the pool's cap as ever, but not in the place of
                 // what a falling cap gives back.
@@ -1543,7 +1603,10 @@ impl State {
     /// and the committed pages it keeps after those.
     fn take_pages(&mut self, order: usize, needed: u32, attempt: &mut Attempt) -> Result<(u32, u32), TakeError> {
         // A matching block can be reused immediately even on a cap step-down.
-        self.settle_for_take();
+        if !attempt.settled {
+            attempt.settled = true;
+            self.settle_for_take();
+        }
         let hit = if keep_commit() { self.warm.pop_fitting(order, needed) } else { self.warm.pop_for(order) };
         self.enforce_cap(self.warm_cap);
         if let Some(WarmBlock { page, committed, .. }) = hit {
@@ -1656,7 +1719,14 @@ impl State {
 
     /// Gives back the block at `address` that was handed out as `kind` for
     /// `bytes`: its bytes counted, or None (said) if no such block is live.
-    fn unblock(&mut self, address: usize, bytes: u64, kind: Kind, what: &str) -> Option<Block> {
+    fn unblock(
+        &mut self,
+        address: usize,
+        bytes: u64,
+        kind: Kind,
+        what: &str,
+        snap: Option<&InFlight>,
+    ) -> Option<Block> {
         let page = self.page_of(address).filter(|&p| self.address(p) == address);
         let Some((page, b)) = page.and_then(|p| Some((p, *self.blocks.get(&p)?))) else {
             breach(format_args!("{what}: {address:#x}+{bytes:#x} is no block handed out; nothing is given back"));
@@ -1676,7 +1746,7 @@ impl State {
         }
         self.blocks.remove(&page);
         self.tail_bytes -= u64::from(b.tail) * PAGE as u64;
-        self.give(page, b.order as usize, b.committed + b.tail);
+        self.give(page, b.order as usize, b.committed + b.tail, snap);
         self.counted = self.counted.saturating_sub(charged);
         // The buffers whose memory lies in it have their pieces released, and the
         // ray-tracing structures named in it end.
@@ -1710,34 +1780,39 @@ impl State {
     /// the reads themselves, so overlapping, failed and cancelled ones need no
     /// count here. Only split an overlapping range, so unrelated slots stay
     /// reusable.
-    fn written_slots(&self, page: u32, mask: u16) -> u16 {
+    fn written_slots(&self, page: u32, mask: u16, snap: Option<&InFlight>) -> u16 {
         debug_assert_ne!(mask, 0);
         let base = self.address(page);
         let first = mask.trailing_zeros() as usize;
         let end = 16 - mask.leading_zeros() as usize;
-        if !Self::written_range(base + first * SLOT, (end - first) * SLOT) {
+        let written = |at: usize, len: usize| match snap {
+            Some(s) => s.written(at, len),
+            None => Self::written_range(at, len),
+        };
+        if !written(base + first * SLOT, (end - first) * SLOT) {
             return 0;
         }
         if end == first + 1 {
             return mask;
         }
-        let mut written = 0;
+        let mut written_mask = 0;
         for i in first..end {
             let bit = 1 << i;
-            if mask & bit != 0 && Self::written_range(base + i * SLOT, SLOT) {
-                written |= bit;
+            if mask & bit != 0 && written(base + i * SLOT, SLOT) {
+                written_mask |= bit;
             }
         }
-        written
+        written_mask
     }
 
     /// Frees the class's resting slots that no read writes any more.
     fn settle_slots(&mut self, gpu: bool) {
+        let snap = InFlight::snapshot();
         let mut pages = std::mem::take(&mut self.resting_small);
         pages.retain(|&page| {
             let mut s = self.small[&page];
             if s.gpu == gpu {
-                let still = self.written_slots(page, s.resting);
+                let still = self.written_slots(page, s.resting, Some(&snap));
                 if still != s.resting {
                     s.resting = still;
                     self.set_small(page, s);
@@ -1803,6 +1878,7 @@ impl State {
         what: &str,
         ranges: Option<&mut Vec<(u64, u64)>>,
         published: bool,
+        snap: Option<&InFlight>,
     ) -> FreedSlots {
         let Some(page) = self.page_of(address) else {
             breach(format_args!("{what}: {address:#x} is outside the arena; nothing is given back"));
@@ -1853,7 +1929,7 @@ impl State {
         crate::pieces::released(address, (n as usize) << 12);
         crate::rt::released(address, (n as usize) << 12);
         if s.used != 0 {
-            let written = if published { self.written_slots(page, mask) } else { 0 };
+            let written = if published { self.written_slots(page, mask, snap) } else { 0 };
             if written != 0 {
                 if s.resting == 0 {
                     self.resting_small.push(page);
@@ -1870,7 +1946,7 @@ impl State {
         }
         self.index(page, self.small[&page], false);
         self.small.remove(&page);
-        self.give(page, 0, 1);
+        self.give(page, 0, 1, snap);
         t.release_used(PAGE as u64);
         self.counted = self.counted.saturating_sub(PAGE as u64);
         add(SMALL_EMPTIED, 1);
@@ -2280,15 +2356,16 @@ unsafe fn alloc_map_locked_inner(t: &Locked, st: &mut State, map: *mut u8, allow
     }
     if let Some(error) = failure {
         let refusal_kind = RefusalKind::for_failed_chunk(size(done), done >= virtuals);
+        let snap = InFlight::snapshot();
         for i in (0..done).rev() {
             let s = size(i);
             // SAFETY: as above.
             let at = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
             if s < BIG {
-                let _ = st.unslot(t, at, slots_for(s), "a refused map's hand-out back", None, false);
+                let _ = st.unslot(t, at, slots_for(s), "a refused map's hand-out back", None, false, Some(&snap));
             } else {
                 let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
-                let _ = st.unblock(at, s, kind, "a refused map's hand-out back");
+                let _ = st.unblock(at, s, kind, "a refused map's hand-out back", Some(&snap));
             }
         }
         // The reservation includes blocks after the failed chunk too.
@@ -2351,6 +2428,10 @@ pub unsafe fn free_map(map: *mut u8) {
         return;
     };
     st.set_caps(caps);
+    // One destinations snapshot for the whole release: every give/unslot
+    // below asks it instead of walking the storage scheduler per chunk.
+    // The title's lock is held, so no new submission starts meanwhile.
+    let snap = InFlight::snapshot();
     let used_before = t.used();
     let mut freed_slots = FreedSlots::default();
     // The first physical chunk, as the header says.
@@ -2358,7 +2439,7 @@ pub unsafe fn free_map(map: *mut u8) {
     if kept != 0 && virtuals != 0 {
         let i = virtuals - 1;
         let (at, size) = (field(i, 1) as usize, field(i, 2));
-        freed_slots.merge(trim(st, &t, at, size, kept));
+        freed_slots.merge(trim(st, &t, at, size, kept, &snap));
         virtuals -= 1;
     } else if kept != 0 {
         breach(format_args!("a map with a page count and no virtual chunk; the count is not read"));
@@ -2373,12 +2454,12 @@ pub unsafe fn free_map(map: *mut u8) {
         let (at, size) = (field(i, 1) as usize, field(i, 2));
         let gpu = i >= first_physical;
         if size < BIG {
-            freed_slots.merge(st.unslot(&t, at, slots_for(size), "a map's small chunk", Some(&mut ranges), true));
+            freed_slots.merge(st.unslot(&t, at, slots_for(size), "a map's small chunk", Some(&mut ranges), true, Some(&snap)));
             add(if gpu { FREED_SLOTS_GPU } else { FREED_SLOTS_CPU }, 1);
             continue;
         }
         let kind = if gpu { Kind::Gpu } else { Kind::Cpu };
-        let Some(block) = st.unblock(at, size, kind, "a map's chunk") else {
+        let Some(block) = st.unblock(at, size, kind, "a map's chunk", Some(&snap)) else {
             continue;
         };
         let bytes = u64::from(block.committed) * PAGE as u64;
@@ -2419,6 +2500,7 @@ fn trim(
     at: usize,
     size: u64,
     kept: u16,
+    snap: &InFlight,
 ) -> FreedSlots {
     add(TRIMS, 1);
 
@@ -2442,7 +2524,7 @@ fn trim(
             return FreedSlots::default();
         }
         if kept & 0xF != 0 {
-            return st.unslot(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), "a trim", None, true);
+            return st.unslot(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), "a trim", None, true, Some(snap));
         }
         return FreedSlots::default();
     }
@@ -2458,7 +2540,7 @@ fn trim(
     }
     let n = slots_for(size);
     if u32::from(kept) < n {
-        return st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk", None, true);
+        return st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk", None, true, Some(snap));
     }
     FreedSlots::default()
 }
@@ -3206,6 +3288,15 @@ mod tests {
                 |at, len| {
                     (at..at + len).contains(&TEST_WRITING.load(Relaxed))
                         || test_reads().iter().any(|&(a, n)| a < at + len && at < a + n)
+                },
+                || {
+                    let mut ranges: Vec<(usize, usize)> =
+                        test_reads().iter().map(|&(a, n)| (a, a + n)).collect();
+                    let w = TEST_WRITING.load(Relaxed);
+                    if w != 0 {
+                        ranges.push((w, w + 1));
+                    }
+                    ranges
                 },
                 None,
             );
@@ -4095,7 +4186,7 @@ mod tests {
                     assert!(alloc_map_locked(t, st, map.as_mut_ptr().cast()));
                 }
                 for map in &full {
-                    st.unblock(map[3] as usize, 4 * PAGE as u64, Kind::Cpu, "a test").unwrap();
+                    st.unblock(map[3] as usize, 4 * PAGE as u64, Kind::Cpu, "a test", None).unwrap();
                     t.release_used(4 * PAGE as u64);
                 }
                 for _ in 0..8 {
@@ -4976,12 +5067,13 @@ mod tests {
             let before = asks();
             assert!(alloc_map(other.as_mut_ptr()));
             assert_eq!(asks(), before);
-            // One recheck for the whole map, and none for the slots its
-            // refusal gives back.
+            // The refusal's settle recheck is one destinations snapshot
+            // for the whole map (not counted as a live ask), and the
+            // slots its refusal gives back ask nothing.
             let mut refused =
                 resource_map(4, &[SLOT as u64, SLOT as u64, SLOT as u64, 15 * SLOT as u64]);
             assert!(!alloc_map(refused.as_mut_ptr().cast()));
-            assert_eq!(asks(), before + 1);
+            assert_eq!(asks(), before);
             TEST_WRITING.store(0, Relaxed);
             for map in [&mut neighbor, &mut other, &mut gpu] {
                 free_map(map.as_mut_ptr());

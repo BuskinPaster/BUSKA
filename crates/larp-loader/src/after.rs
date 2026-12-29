@@ -12,7 +12,7 @@
 //! no function's.
 
 use std::cell::RefCell;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
 
@@ -28,6 +28,25 @@ struct Site {
 }
 
 static SITES: Mutex<Vec<Site>> = Mutex::new(Vec::new());
+/// The sites as a leaked slice, published on the first thunk entry: calls
+/// are installed before any title code runs (the contract on [`call_after`]),
+/// so by the first entry the list is complete and the thunk's per-call
+/// reads need no lock. A site installed after publication (outside the
+/// contract) still resolves through the mutex fallback in `site_at`.
+static PUBLISHED: OnceLock<&'static [Site]> = OnceLock::new();
+
+fn site_at(site: usize) -> Site {
+    if let Some(sites) = PUBLISHED.get()
+        && let Some(s) = sites.get(site)
+    {
+        return *s;
+    }
+    let sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+    let found = sites[site];
+    let leaked: &'static [Site] = Box::leak(sites.clone().into_boxed_slice());
+    let _ = PUBLISHED.set(leaked);
+    found
+}
 
 thread_local! {
     /// The calls under way on this thread: site, return address, rcx.
@@ -36,12 +55,12 @@ thread_local! {
 
 extern "C" fn enter(site: usize, back: usize, first: usize) -> usize {
     UNDER_WAY.with_borrow_mut(|calls| calls.push((site, back, first)));
-    SITES.lock().unwrap_or_else(|e| e.into_inner())[site].callee
+    site_at(site).callee
 }
 
 extern "C" fn leave() -> usize {
     let (site, back, first) = UNDER_WAY.with_borrow_mut(|calls| calls.pop()).expect("a call that was entered");
-    let site = SITES.lock().unwrap_or_else(|e| e.into_inner())[site];
+    let site = site_at(site);
     (site.after)(first, site.cookie);
     back
 }

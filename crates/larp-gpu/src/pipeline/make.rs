@@ -5148,11 +5148,13 @@ mod tests {
             hash: hash.to_owned(),
             cull: false,
             container: Vec::new(),
+            programs: OnceLock::new(),
             builder_spilled: OnceLock::new(),
             compile_started: Default::default(),
             translated: OnceLock::new(),
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
+            unpromoted: [OnceLock::new(), OnceLock::new()],
         })
     }
 
@@ -5206,11 +5208,13 @@ mod tests {
                         hash: "d4f7cbbbf181e452".to_owned(),
                         cull: false,
                         container: bytes.clone(),
+                        programs: Default::default(),
                         builder_spilled: Default::default(),
                         translated: Default::default(),
                         compile_started: Default::default(),
                         unreplaced: Default::default(),
                         quad: Default::default(),
+                        unpromoted: Default::default(),
                     };
                     start.wait();
                     assert_eq!(shader.translated().unwrap().replaced, sharp);
