@@ -1041,13 +1041,9 @@ function mountShell(): void {
         </nav>
         <div class="grow" data-tauri-drag-region></div>
         <div class="rail-links">
-          <button type="button" class="rail-link fluxer" data-action="open-link" data-link="fluxer" aria-label="${tx('Join Fluxer')}" title="${tx('Join the BUSKA server on Fluxer')}">
-            <span class="rail-link-icon">${icons.fluxer}</span>
-            <span class="rail-link-text"><strong>${tx('Join Fluxer')}</strong><small>${tx('BUSKA community')}</small></span>
-          </button>
-          <button type="button" class="rail-link kofi" data-action="open-link" data-link="kofi" aria-label="${tx('Support BUSKA')}" title="${tx('Support BUSKA on Ko-fi')}">
-            <span class="rail-link-icon">${icons.kofi}</span>
-            <span class="rail-link-text"><strong>${tx('Support BUSKA')}</strong><small>${tx('Buy me a Ko-fi')}</small></span>
+          <button type="button" class="rail-link updates" data-action="open-link" data-link="updates" aria-label="${tx('Check for updates')}" title="${tx('Check for updates on GitHub')}">
+            <span class="rail-link-icon">${icons.refresh}</span>
+            <span class="rail-link-text"><strong>${tx('Check for updates')}</strong><small>${tx('BUSKA releases')}</small></span>
           </button>
         </div>
       </header>
